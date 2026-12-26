@@ -1,0 +1,27 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- TDD-004 §4.2. Never edit a released changeSet: add a new one. -->
+<databaseChangeLog xmlns="http://www.liquibase.org/xml/ns/dbchangelog"
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xsi:schemaLocation="http://www.liquibase.org/xml/ns/dbchangelog http://www.liquibase.org/xml/ns/dbchangelog/dbchangelog-4.20.xsd">
+  <changeSet author="keycloak-event-delivery" id="evd-outbox-1">
+    <createTable tableName="EVD_OUTBOX">
+      <column name="ID" type="VARCHAR(36)"><constraints primaryKey="true" nullable="false" primaryKeyName="PK_EVD_OUTBOX"/></column>
+      <!-- No foreign key: deleting a realm or a user must never fail because of the outbox. -->
+      <column name="REALM_ID" type="VARCHAR(36)"><constraints nullable="false"/></column>
+      <column name="USER_ID" type="VARCHAR(36)"/>
+      <column name="TYPE" type="VARCHAR(64)"><constraints nullable="false"/></column>
+      <column name="PAYLOAD" type="TEXT"><constraints nullable="false"/></column>
+      <column name="STATUS" type="VARCHAR(16)"><constraints nullable="false"/></column>
+      <column name="ATTEMPTS" type="INT"><constraints nullable="false"/></column>
+      <column name="NEXT_ATTEMPT_AT" type="BIGINT"><constraints nullable="false"/></column>
+      <column name="LEASE_OWNER" type="VARCHAR(64)"/>
+      <column name="LEASE_UNTIL" type="BIGINT"/>
+      <column name="LAST_ERROR" type="VARCHAR(255)"/>
+      <column name="CREATED_AT" type="BIGINT"><constraints nullable="false"/></column>
+    </createTable>
+    <createIndex tableName="EVD_OUTBOX" indexName="IDX_EVD_OUTBOX_DUE">
+      <column name="STATUS"/>
+      <column name="NEXT_ATTEMPT_AT"/>
+    </createIndex>
+  </changeSet>
+</databaseChangeLog>

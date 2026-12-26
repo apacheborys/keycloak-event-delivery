@@ -1,0 +1,36 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/apacheborys/keycloak-event-delivery/blob/main/docs/envelope-v1.json",
+  "title": "Keycloak event delivery envelope, version 1",
+  "description": "One Keycloak event about a user. Ids and field names only, never values. Unknown types must be accepted and ignored by receivers.",
+  "type": "object",
+  "required": ["specversion", "id", "type", "source", "realm", "occurredAt", "origin"],
+  "properties": {
+    "specversion": { "const": "1" },
+    "id": { "type": "string", "description": "Keycloak's event id; the idempotency key, also found in Keycloak's stored events" },
+    "type": {
+      "type": "string",
+      "examples": ["user.created", "user.updated", "user.email_changed", "user.email_verified", "user.password_changed",
+        "user.deleted", "user.roles_changed", "user.groups_changed", "user.locked"]
+    },
+    "source": { "const": "keycloak" },
+    "realm": { "type": "string", "description": "The realm name" },
+    "occurredAt": { "type": "string", "format": "date-time", "description": "UTC, with milliseconds" },
+    "userId": { "type": "string" },
+    "changes": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "Changed field names, for user.updated from a user's own profile update. Left out when empty or when the envelope would exceed 16 KiB"
+    },
+    "origin": {
+      "type": "object",
+      "required": ["kind", "keycloakType"],
+      "properties": {
+        "kind": { "enum": ["user", "admin"] },
+        "keycloakType": { "type": "string", "description": "Keycloak's event type, or OPERATION:RESOURCE for admin events; for debugging" }
+      },
+      "additionalProperties": false
+    }
+  },
+  "additionalProperties": false
+}

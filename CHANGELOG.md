@@ -18,3 +18,8 @@ All notable changes to this project are documented here. The format follows
   event id, and writes them to the `EVD_OUTBOX` table after commit, in a transaction of its own with a 200 ms
   timeout (`outbox-timeout-ms`). A failure is logged and counted and never fails the request.
 - Metrics: `event_delivery_recorded_total` and `event_delivery_record_failures_total` per realm.
+- Core: the dispatcher. Each node claims due rows with a lease and `SKIP LOCKED`, sends them outside any
+  transaction on a bounded pool, and settles the results: delete, retry with full-jitter backoff (15 min cap,
+  or the target's hint), or dead after `max-attempts`. A circuit breaker pauses a failing realm for 60 s.
+  Housekeeping deletes old dead rows and rows of deleted realms, and bounds each realm's pending rows.
+- Metrics: delivered, retried, dead and dropped counters, and the outbox depth gauge, per realm.

@@ -20,7 +20,7 @@ class OutboxSchemaTest {
         OutboxSchema schema = new OutboxSchema();
         assertEquals("event-delivery", schema.getId());
         assertEquals("event-delivery", schema.getFactoryId());
-        assertTrue(schema.getEntities().isEmpty());
+        assertEquals(1, schema.getEntities().size());
         assertSame(schema, schema.create(null));
         assertNotNull(getClass().getClassLoader().getResource(schema.getChangelogLocation()));
         schema.init(null);

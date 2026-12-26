@@ -1,5 +1,6 @@
 package io.github.apacheborys.keycloak.events.recording;
 
+import io.github.apacheborys.keycloak.events.dispatch.OutboxEntity;
 import java.util.List;
 import org.keycloak.Config;
 import org.keycloak.connections.jpa.entityprovider.JpaEntityProvider;
@@ -8,18 +9,18 @@ import org.keycloak.models.KeycloakSession;
 import org.keycloak.models.KeycloakSessionFactory;
 
 /**
- * Hands Keycloak the outbox changelog, which creates {@code EVD_OUTBOX} at start (TDD-004 §4.2).
- * The rows are written with native SQL, so no entity is mapped.
+ * Hands Keycloak the outbox changelog, which creates {@code EVD_OUTBOX} at start (TDD-004 §4.2),
+ * and the entity the dispatcher reads it through. Rows are written with native SQL.
  */
 public class OutboxSchema implements JpaEntityProvider, JpaEntityProviderFactory {
 
     static final String ID = "event-delivery";
 
-    // Required on 26.0; deprecated for removal on 26.8, where no entity is needed either.
+    // Required on 26.0; deprecated for removal on 26.8.
     @Override
     @SuppressWarnings({"deprecation", "removal"})
     public List<Class<?>> getEntities() {
-        return List.of();
+        return List.of(OutboxEntity.class);
     }
 
     @Override

@@ -41,12 +41,21 @@ class DeliveryEventListenerFactoryTest {
         assertEquals("event-delivery", factory.getId());
         assertTrue(factory.isGlobal());
         assertEquals("outbox-timeout-ms", factory.getConfigMetadata().get(0).getName());
+        assertEquals(9, factory.getConfigMetadata().size());
         factory.close();
     }
 
     @Test
     void readsAPositiveTimeout() {
         Config.Scope scope = mock(Config.Scope.class);
+        when(scope.getLong(
+                        org.mockito.ArgumentMatchers.anyString(),
+                        org.mockito.ArgumentMatchers.anyLong()))
+                .thenAnswer(i -> i.getArgument(1));
+        when(scope.getInt(
+                        org.mockito.ArgumentMatchers.anyString(),
+                        org.mockito.ArgumentMatchers.anyInt()))
+                .thenAnswer(i -> i.getArgument(1));
         when(scope.getInt("outbox-timeout-ms", 200)).thenReturn(150);
         factory.init(scope);
         assertEquals(200, DeliveryEventListenerFactory.timeout(200));
@@ -75,7 +84,7 @@ class DeliveryEventListenerFactoryTest {
 
     @Test
     void createsListenersAfterPostInit() throws SQLException {
-        factory.postInit(database("PostgreSQL"));
+        factory.startRecording(database("PostgreSQL"));
         assertInstanceOf(
                 DeliveryEventListener.class,
                 factory.create(mock(KeycloakSession.class, withSettings())));

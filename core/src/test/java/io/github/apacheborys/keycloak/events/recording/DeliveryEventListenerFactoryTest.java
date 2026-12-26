@@ -1,0 +1,83 @@
+package io.github.apacheborys.keycloak.events.recording;
+
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.mockito.Mockito.mock;
+import static org.mockito.Mockito.when;
+import static org.mockito.Mockito.withSettings;
+
+import java.sql.Connection;
+import java.sql.DatabaseMetaData;
+import java.sql.SQLException;
+import org.junit.jupiter.api.Test;
+import org.keycloak.Config;
+import org.keycloak.connections.jpa.JpaConnectionProvider;
+import org.keycloak.connections.jpa.JpaConnectionProviderFactory;
+import org.keycloak.models.KeycloakSession;
+import org.keycloak.models.KeycloakSessionFactory;
+import org.keycloak.provider.ProviderFactory;
+
+class DeliveryEventListenerFactoryTest {
+
+    private final DeliveryEventListenerFactory factory = new DeliveryEventListenerFactory();
+
+    private static KeycloakSessionFactory database(String product) throws SQLException {
+        KeycloakSessionFactory sessionFactory = mock(KeycloakSessionFactory.class);
+        JpaConnectionProviderFactory jpa = mock(JpaConnectionProviderFactory.class);
+        Connection connection = mock(Connection.class);
+        DatabaseMetaData meta = mock(DatabaseMetaData.class);
+        when(sessionFactory.getProviderFactory(JpaConnectionProvider.class)).thenAnswer(i -> jpa);
+        when(jpa.getConnection()).thenReturn(connection);
+        when(connection.getMetaData()).thenReturn(meta);
+        when(meta.getDatabaseProductName()).thenReturn(product);
+        return sessionFactory;
+    }
+
+    @Test
+    void isTheGlobalEventDeliveryListener() {
+        assertEquals("event-delivery", factory.getId());
+        assertTrue(factory.isGlobal());
+        assertEquals("outbox-timeout-ms", factory.getConfigMetadata().get(0).getName());
+        factory.close();
+    }
+
+    @Test
+    void readsAPositiveTimeout() {
+        Config.Scope scope = mock(Config.Scope.class);
+        when(scope.getInt("outbox-timeout-ms", 200)).thenReturn(150);
+        factory.init(scope);
+        assertEquals(200, DeliveryEventListenerFactory.timeout(200));
+        assertThrows(IllegalArgumentException.class, () -> DeliveryEventListenerFactory.timeout(0));
+    }
+
+    @Test
+    void identifiesPostgres() throws SQLException {
+        assertTrue(DeliveryEventListenerFactory.isPostgres(database("PostgreSQL")));
+        assertFalse(DeliveryEventListenerFactory.isPostgres(database("MySQL")));
+    }
+
+    @Test
+    void fallsBackWhenTheDatabaseIsUnknown() throws SQLException {
+        KeycloakSessionFactory broken = database("x");
+        JpaConnectionProviderFactory jpa =
+                (JpaConnectionProviderFactory)
+                        broken.getProviderFactory(JpaConnectionProvider.class);
+        when(jpa.getConnection()).thenThrow(new IllegalStateException("no pool"));
+        assertFalse(DeliveryEventListenerFactory.isPostgres(broken));
+        KeycloakSessionFactory other = mock(KeycloakSessionFactory.class);
+        ProviderFactory<?> notJpa = mock(ProviderFactory.class);
+        when(other.getProviderFactory(JpaConnectionProvider.class)).thenAnswer(i -> notJpa);
+        assertFalse(DeliveryEventListenerFactory.isPostgres(other));
+    }
+
+    @Test
+    void createsListenersAfterPostInit() throws SQLException {
+        factory.postInit(database("PostgreSQL"));
+        assertInstanceOf(
+                DeliveryEventListener.class,
+                factory.create(mock(KeycloakSession.class, withSettings())));
+    }
+}

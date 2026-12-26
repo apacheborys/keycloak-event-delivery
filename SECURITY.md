@@ -24,7 +24,7 @@ If no private security channel is configured yet, contact the maintainer directl
 
 ## Scope Notes
 
-This project records Keycloak events and delivers them to configured endpoints as signed webhooks.
+This project records Keycloak events and delivers them to configured targets: signed HTTP webhooks, AWS SQS or GCP Pub/Sub.
 When reporting security issues, include whether the issue affects:
 
 - webhook signing or the secret's handling

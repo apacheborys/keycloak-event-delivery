@@ -18,7 +18,7 @@ Describe your proposed approach.
 
 Explain any impact on:
 
-- the webhook payload or signature
+- the event payload, the webhook signature, or a transport
 - Keycloak login latency
 - operational/security constraints
 

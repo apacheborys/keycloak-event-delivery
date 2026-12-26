@@ -11,8 +11,7 @@ Describe what changed and why.
 
 ## Validation
 
-- [ ] `./mvnw test` passes locally
-- [ ] `./mvnw -DskipTests package` succeeds
+- [ ] `./mvnw verify` passes locally on both supported Keycloak versions (`make test REPO=keycloak-event-delivery`)
 - [ ] I added/updated tests where relevant
 
 ## Migration / Compatibility Notes

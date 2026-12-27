@@ -18,7 +18,7 @@ Status: in development (milestone M6). Nothing is released yet.
 |---|---|---|
 | `core` | `keycloak-event-delivery-<v>.jar` | The transport SPI (`event-delivery-transport`), the realm settings, the listener, the outbox, the dispatcher and the `http` transport |
 | `transport-aws-sqs` | `keycloak-event-delivery-aws-sqs-<v>.jar` | The `aws-sqs` transport, with the AWS SDK shaded (about 5.5 MB) |
-| `transport-gcp-pubsub` (to come) | `keycloak-event-delivery-gcp-pubsub-<v>.jar` | Pub/Sub transport, Google auth library shaded |
+| `transport-gcp-pubsub` | `keycloak-event-delivery-gcp-pubsub-<v>.jar` | The `gcp-pubsub` transport over REST, with Google's auth library shaded (about 7 MB) |
 
 The core has no third-party dependencies. A new target is a new jar that implements the SPI. A transport jar shades
 its dependencies under `io.github.apacheborys.keycloak.events.shaded`, so they cannot clash with Keycloak's.
@@ -235,6 +235,59 @@ are saved and again before each send:
 Set them with `KC_SPI_EVENT_DELIVERY_TRANSPORT_AWS_SQS_ALLOWED_ACCOUNTS` and so on. Without
 `endpoint-override`, a queue URL must be an AWS SQS URL over `https`, so a realm cannot send events elsewhere.
 
+## GCP Pub/Sub transport
+
+The `gcp-pubsub` transport, in its own jar, publishes each event as one Pub/Sub message over REST (no gRPC).
+
+| Realm field | Meaning |
+|---|---|
+| `gcp-pubsub.topic` | `projects/<project id>/topics/<topic>` |
+| `gcp-pubsub.ordering` | `true`: the user id (the realm id for an event without one) is the ordering key. Default `false` |
+
+**The message.** `topics.publish`, up to 100 messages per call; a call succeeds or fails as a whole. Data is the
+envelope; attributes `eventId`, `type`, `realm` and `occurredAt`. Pub/Sub delivers at least once: deduplicate by
+`eventId`. With ordering on, a subscription created with message ordering gets each user's events in order, and
+after a failed call the rest of the batch waits for the next round. Pub/Sub keeps that order only for messages
+published in one region: if Keycloak nodes run in several regions, set `endpoint-override` to one regional
+endpoint (`https://<region>-pubsub.googleapis.com`).
+
+**The answer.**
+
+| Answer | Result |
+|---|---|
+| 2xx | Delivered |
+| 429, 5xx, 401, a timeout, Pub/Sub not reached, no token, any other status | Retry |
+| 403, 404 (no permission, or the topic does not exist) | Dead |
+
+- Timeouts: 2 s to connect, 5 s for the call, never past the send's deadline; the token lookup counts against it.
+  Redirects are not followed.
+- `LAST_ERROR` and the logs carry the status or the kind of failure (`Pub/Sub HTTP 503`), never a body.
+
+**Credentials.** Only Application Default Credentials of the Keycloak server: the attached service account on
+GCE, GKE (Workload Identity) or Cloud Run, or a key file named by `GOOGLE_APPLICATION_CREDENTIALS`. A realm
+administrator cannot enter keys. Grant the server's service account `roles/pubsub.publisher` on the one topic:
+
+```sh
+gcloud pubsub topics add-iam-policy-binding keycloak-events \
+  --project=my-project \
+  --member=serviceAccount:keycloak@my-project.iam.gserviceaccount.com \
+  --role=roles/pubsub.publisher
+```
+
+A topic encrypted with a customer-managed key also needs the Pub/Sub service agent to hold
+`roles/cloudkms.cryptoKeyEncrypterDecrypter` on that key (a project setting, not the server's).
+
+**Operator policy.** Options of the `event-delivery-transport` SPI, provider `gcp-pubsub`, checked when the
+settings are saved and again before each send:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `allowed-projects` | empty: any project | Comma-separated project ids a topic may belong to |
+| `endpoint-override` | `https://pubsub.googleapis.com` | Another endpoint: the emulator for tests, or a private one. Tokens go only over `https`; the emulator over `http` gets none |
+
+Set them with `KC_SPI_EVENT_DELIVERY_TRANSPORT_GCP_PUBSUB_ALLOWED_PROJECTS` and so on. A topic name is checked
+character by character (no `%`), so it stays one path of the Google endpoint.
+
 ## Options
 
 | Option | Default | Meaning |
@@ -295,7 +348,7 @@ GitHub Actions minutes are exhausted, so CI runs locally: `make test REPO=keyclo
 - [EPIC-008](https://github.com/apacheborys/keycloak-cluster/blob/main/docs/backlog/epics/EPIC-008-keycloak-event-webhooks.md):
   delivery.
 
-Receivers for PHP (an SQS worker can hand each message body to the same handler):
+Receivers for PHP (an SQS or Pub/Sub worker can hand each message body to the same handler):
 - [`keycloak-php-client`](https://github.com/apacheborys/keycloak-php-client): signature check and typed events;
 - [`symfony-keycloak-bundle`](https://github.com/apacheborys/symfony-keycloak-bundle): webhook route and catch-up.
 

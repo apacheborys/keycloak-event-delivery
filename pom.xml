@@ -23,6 +23,7 @@
   <modules>
     <module>core</module>
     <module>transport-aws-sqs</module>
+    <module>transport-gcp-pubsub</module>
   </modules>
 
   <properties>
@@ -36,6 +37,7 @@
     <micrometer.version>1.13.5</micrometer.version>
     <!-- Shaded into the aws-sqs jar (TDD-004 §4.1); osv-scanner checks it in local CI. -->
     <awssdk.version>2.46.7</awssdk.version>
+    <google-auth.version>1.61.0</google-auth.version>
     <!-- 1.28.0 is the last release that runs on Java 17, the build JDK. -->
     <google-java-format.version>1.28.0</google-java-format.version>
     <!-- Raise these when coverage grows; never lower them. -->

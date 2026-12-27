@@ -30,6 +30,11 @@ All notable changes to this project are documented here. The format follows
   `require-https`) is checked on save and before each send, against the address actually connected to.
 - Core: the database is identified at the first write, so on Keycloak 26.0 with a fresh database the PostgreSQL
   timeouts apply without a restart. Batches that fail while Keycloak starts are logged as warnings.
+- `transport-gcp-pubsub`: the `gcp-pubsub` transport, a jar of its own with Google's auth library shaded. REST
+  `topics.publish`, 100 messages per call, the envelope as data with `eventId`, `type`, `realm`, `occurredAt`
+  attributes; the user id as ordering key when the realm turns ordering on. Tokens only from Application Default
+  Credentials, and only over https. Operator policy `allowed-projects` and `endpoint-override`.
+- Core: `MessageAttributes`, the attributes queue and topic transports put next to the envelope.
 - `transport-aws-sqs`: the `aws-sqs` transport, a jar of its own with the AWS SDK shaded. `SendMessageBatch`
   with the envelope as body and `eventId`, `type`, `realm`, `occurredAt` attributes; on a FIFO queue the user id
   as message group and the event id as deduplication id. Credentials only from the AWS default chain. Operator

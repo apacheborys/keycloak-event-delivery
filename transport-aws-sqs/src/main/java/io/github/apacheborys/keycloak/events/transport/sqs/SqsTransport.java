@@ -3,9 +3,9 @@ package io.github.apacheborys.keycloak.events.transport.sqs;
 import io.github.apacheborys.keycloak.events.transport.DeliveryResult;
 import io.github.apacheborys.keycloak.events.transport.DeliveryTransport;
 import io.github.apacheborys.keycloak.events.transport.InvalidSettingsException;
+import io.github.apacheborys.keycloak.events.transport.MessageAttributes;
 import io.github.apacheborys.keycloak.events.transport.OutboxMessage;
 import io.github.apacheborys.keycloak.events.transport.RealmDeliverySettings;
-import java.io.IOException;
 import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
@@ -14,7 +14,6 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.function.Supplier;
-import org.keycloak.util.JsonSerialization;
 import software.amazon.awssdk.core.exception.SdkException;
 import software.amazon.awssdk.services.sqs.SqsClient;
 import software.amazon.awssdk.services.sqs.model.BatchResultErrorEntry;
@@ -170,9 +169,7 @@ final class SqsTransport implements DeliveryTransport {
 
     static SendMessageBatchRequestEntry entry(String entryId, OutboxMessage message, boolean fifo) {
         Map<String, MessageAttributeValue> attributes = new HashMap<>();
-        attributes.put("eventId", text(message.id()));
-        attributes.put("type", text(message.type()));
-        envelopeFields(message.payload()).forEach((k, v) -> attributes.put(k, text(v)));
+        MessageAttributes.of(message).forEach((k, v) -> attributes.put(k, text(v)));
         SendMessageBatchRequestEntry.Builder entry =
                 SendMessageBatchRequestEntry.builder()
                         .id(entryId)
@@ -183,22 +180,6 @@ final class SqsTransport implements DeliveryTransport {
                     .messageDeduplicationId(message.id());
         }
         return entry.build();
-    }
-
-    /** The realm name and time from the envelope, for the attributes; none if it does not parse. */
-    private static Map<String, String> envelopeFields(String payload) {
-        Map<String, String> fields = new HashMap<>();
-        try {
-            Map<?, ?> envelope = JsonSerialization.readValue(payload, Map.class);
-            for (String name : List.of("realm", "occurredAt")) {
-                if (envelope.get(name) instanceof String value && !value.isEmpty()) {
-                    fields.put(name, value);
-                }
-            }
-        } catch (IOException e) {
-            // The attributes are a convenience; the body is the contract.
-        }
-        return fields;
     }
 
     private static MessageAttributeValue text(String value) {

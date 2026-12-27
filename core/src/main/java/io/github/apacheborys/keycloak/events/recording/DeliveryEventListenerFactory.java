@@ -8,6 +8,7 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
+import java.util.Optional;
 import org.jboss.logging.Logger;
 import org.keycloak.Config;
 import org.keycloak.connections.jpa.JpaConnectionProvider;
@@ -70,31 +71,35 @@ public class DeliveryEventListenerFactory implements EventListenerProviderFactor
     }
 
     void startRecording(KeycloakSessionFactory factory) {
-        boolean postgres = isPostgres(factory);
         writer =
                 new OutboxWriter(
                         job -> KeycloakModelUtils.runJobInTransaction(factory, job::accept),
                         timeoutMs,
-                        postgres,
+                        new DatabaseCheck(() -> identifyPostgres(factory)),
                         new RecordingMetrics());
         LOG.infof("Event delivery recording ready (outbox timeout %d ms)", timeoutMs);
     }
 
-    /** Whether the database is PostgreSQL, read once from a connection's metadata. */
-    static boolean isPostgres(KeycloakSessionFactory factory) {
+    /**
+     * Whether the database is PostgreSQL, from a connection's metadata; empty while the database
+     * cannot be reached yet. On Keycloak 26.0 a fresh database is not ready at {@code postInit}, so
+     * the check runs at the first write instead (TASK-060).
+     */
+    static Optional<Boolean> identifyPostgres(KeycloakSessionFactory factory) {
         if (!(factory.getProviderFactory(JpaConnectionProvider.class)
                 instanceof JpaConnectionProviderFactory jpa)) {
-            return false;
+            return Optional.of(false);
         }
         try (Connection connection = jpa.getConnection()) {
-            return connection
-                    .getMetaData()
-                    .getDatabaseProductName()
-                    .toLowerCase(Locale.ROOT)
-                    .contains("postgres");
+            return Optional.of(
+                    connection
+                            .getMetaData()
+                            .getDatabaseProductName()
+                            .toLowerCase(Locale.ROOT)
+                            .contains("postgres"));
         } catch (SQLException | RuntimeException e) {
-            LOG.warnf("Database not identified, so the JPA query timeout applies: %s", e);
-            return false;
+            LOG.debugf("Database not identified yet: %s", e);
+            return Optional.empty();
         }
     }
 

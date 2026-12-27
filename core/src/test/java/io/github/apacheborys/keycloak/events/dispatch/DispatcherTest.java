@@ -21,6 +21,7 @@ import io.github.apacheborys.keycloak.events.transport.DeliveryResult;
 import io.github.apacheborys.keycloak.events.transport.OutboxMessage;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import jakarta.persistence.EntityManager;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
@@ -150,7 +151,7 @@ class DispatcherTest {
             }
 
             @Override
-            public List<DeliveryResult> send(List<OutboxMessage> messages) {
+            public List<DeliveryResult> send(List<OutboxMessage> messages, Instant deadline) {
                 return send.apply(messages);
             }
         };
@@ -175,6 +176,39 @@ class DispatcherTest {
                 .thenReturn(List.of());
         assertEquals(0, dispatcher().runBatch());
         verify(store, never()).settle(any(), any(), anyMap(), anyLong());
+    }
+
+    @Test
+    void givesEachSendADeadlineInsideTheLease() {
+        when(store.dueRealms(em, 10_000)).thenReturn(List.of("r1"));
+        List<Instant> deadlines = new ArrayList<>();
+        targets.put(
+                "r1",
+                new Dispatcher.Target() {
+                    @Override
+                    public String realmName() {
+                        return "demo";
+                    }
+
+                    @Override
+                    public List<DeliveryResult> send(
+                            List<OutboxMessage> messages, Instant deadline) {
+                        deadlines.add(deadline);
+                        return List.of(new DeliveryResult.Delivered("m1"));
+                    }
+                });
+        when(store.claim(eq(em), anyCollection(), anyLong(), anyString(), anyLong(), anyInt()))
+                .thenReturn(List.of(row("r1", "m1")));
+        when(store.settle(eq(em), eq("node-a"), anyMap(), anyLong())).thenReturn(List.of());
+        dispatcher().runBatch();
+        long leaseUntil = 10_000 + OPTIONS.leaseMs();
+        assertEquals(
+                List.of(
+                        Instant.ofEpochMilli(
+                                Math.min(
+                                        10_000 + OPTIONS.sendTimeoutMs(),
+                                        leaseUntil - OPTIONS.sendTimeoutMs()))),
+                deadlines);
     }
 
     @Test
@@ -324,6 +358,7 @@ class DispatcherTest {
         when(store.dueRealms(any(), anyLong())).thenThrow(new IllegalStateException("db down"));
         Dispatcher d = dispatcher();
         d.trigger();
+        now.addAndGet(Dispatcher.STARTUP_GRACE_MS);
         d.trigger();
         verify(store, org.mockito.Mockito.times(2)).dueRealms(any(), anyLong());
         java.util.concurrent.atomic.AtomicInteger attempts =

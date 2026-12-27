@@ -28,7 +28,7 @@ class OutboxWriterTest {
     private final SimpleMeterRegistry registry = new SimpleMeterRegistry();
     private final List<Consumer<KeycloakSession>> jobs = new ArrayList<>();
     private final OutboxWriter writer =
-            new OutboxWriter(jobs::add, 200, true, new RecordingMetrics(registry));
+            new OutboxWriter(jobs::add, 200, () -> true, new RecordingMetrics(registry));
     private final OutboxRow row = new OutboxRow("id", "realm-id", "user", "user.created", "{}", 1L);
 
     private KeycloakSession session(boolean active) {
@@ -103,7 +103,7 @@ class OutboxWriterTest {
                                     "wrapped", new IllegalStateException("relation missing"));
                         },
                         200,
-                        false,
+                        () -> false,
                         new RecordingMetrics(registry));
         failing.write(row, "demo");
         assertEquals(1, count(RecordingMetrics.RECORD_FAILURES));

@@ -16,7 +16,7 @@ Status: in development (milestone M6). Nothing is released yet.
 
 | Module | Jar | Contents |
 |---|---|---|
-| `core` | `keycloak-event-delivery-<v>.jar` | Today: the transport SPI (`event-delivery-transport`), the realm settings, the listener, the outbox and the dispatcher. To come: the `http` transport |
+| `core` | `keycloak-event-delivery-<v>.jar` | The transport SPI (`event-delivery-transport`), the realm settings, the listener, the outbox, the dispatcher and the `http` transport |
 | `transport-aws-sqs` (to come) | `keycloak-event-delivery-aws-sqs-<v>.jar` | SQS transport, AWS SDK shaded |
 | `transport-gcp-pubsub` (to come) | `keycloak-event-delivery-gcp-pubsub-<v>.jar` | Pub/Sub transport, Google auth library shaded |
 
@@ -27,7 +27,11 @@ The core has no third-party dependencies. A new target is a new jar that impleme
 1. Copy the core jar, and the jar of each transport you use, into Keycloak's `providers/`, then run `kc.sh build`
    (or start with `--optimized` off).
 2. Start Keycloak. At the first start, Keycloak creates the `EVD_OUTBOX` table with the extension's Liquibase
-   changelog. The log then shows `Event delivery recording ready (outbox timeout 200 ms)`.
+   changelog. The log then shows `Event delivery recording ready (outbox timeout 200 ms)`, and at the first
+   recorded event `Event delivery outbox writes use PostgreSQL statement and lock timeouts` (or `the JPA query
+   timeout` on other databases).
+   - On a fresh database, Keycloak 26.0 creates the table only after the extension has started. The dispatcher's
+     first batches then fail, and are logged as warnings during the first two minutes.
 3. Keycloak warns that the extension implements internal SPIs (`eventsListener`, `jpa-entity-provider`,
    `ui-tab`). That is expected: each supported Keycloak version is built and tested.
 
@@ -93,7 +97,9 @@ A background dispatcher on every node sends the recorded events through the real
 - **Claim.** Every `interval-ms`, a node claims up to `batch-size` due rows with a lease (`lease-ms`), skipping
   rows another node holds (`SKIP LOCKED`). Nodes share the work; a row has one owner at a time.
 - **Send.** Outside any transaction, on `threads` sender threads, one call per realm. No send starts later than
-  two `send-timeout-ms` before the lease ends; such rows are released and claimed again.
+  two `send-timeout-ms` before the lease ends; such rows are released and claimed again. Each send gets a
+  deadline of `send-timeout-ms` (and at least one `send-timeout-ms` before the lease ends): events the transport
+  has not sent by then are retried.
 - **Settle.** Delivered rows are deleted. A retry is due again after a full-jitter backoff (at most 15 minutes,
   or the target's own hint). After `max-attempts` attempts, or a permanent refusal, the row is `DEAD` and an
   ERROR is logged.
@@ -113,6 +119,53 @@ Metrics, on Keycloak's management port when `metrics-enabled` is on, tagged by r
 `event_delivery_retried_total`, `event_delivery_dead_total`, `event_delivery_dropped_total`, and the gauge
 `event_delivery_outbox_depth` (pending rows, refreshed every minute; each node reports the same value).
 
+## HTTP transport
+
+The `http` transport, in the core jar, posts each event to the realm's webhook URL.
+
+| Realm field | Meaning |
+|---|---|
+| `http.url` | The webhook URL. `https://` unless the operator allows `http://` |
+| `http.secret` | Signs each request. At least 16 characters, or a vault reference such as `${vault.events-secret}` |
+
+**The request.** One `POST` per event, in order, with the envelope as a JSON body and these headers:
+- `X-Keycloak-Event-Id`: the envelope `id`, for deduplication;
+- `X-Keycloak-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, t + "." + body)>`. A receiver recomputes
+  it over the raw body, compares in constant time, and refuses an old `t` (5 minutes is a good window).
+  [docs/signature-vectors.json](docs/signature-vectors.json) holds test vectors.
+
+**The answer.**
+
+| Answer | Result |
+|---|---|
+| 2xx | Delivered |
+| 408, 429, 5xx, a timeout, a refused connection, a TLS failure | Retry; `Retry-After` (seconds or a date) is honoured |
+| Any other status, redirects included (they are not followed) | Dead |
+
+- After a retry, the rest of that realm's batch is not sent and is retried too. A target that is down then costs
+  one timeout per batch, not one per event.
+- Timeouts: 2 s to connect, 5 s for the whole exchange, never past the send's deadline. The response body is
+  not read.
+- `LAST_ERROR` and the logs carry the status or the kind of failure (`HTTP 503`, `timeout`), never the response
+  body.
+
+**Operator policy.** Options of the `event-delivery-transport` SPI, provider `http`, checked when the settings
+are saved and again before each send:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `allowed-hosts` | empty: any host | Comma-separated host names a URL may use, exact or `*.suffix` |
+| `allow-private-addresses` | `false` | Allow loopback, private, link-local (cloud metadata), carrier-grade NAT, unique-local and reserved addresses |
+| `require-https` | `true` | Refuse `http://` URLs |
+
+Set them with `KC_SPI_EVENT_DELIVERY_TRANSPORT_HTTP_ALLOWED_HOSTS` and so on, on 26.0 and 26.8.
+- **DNS rebinding.** The host is resolved again before each send, and the connection goes to an address that
+  passes the policy. The `Host` header and the TLS server name stay the URL's host, and the certificate is
+  checked against it.
+- **Trust.** Certificates are checked against the JVM's default trust store.
+- **No user info.** A URL with a user name or password is refused; the host must be ASCII (punycode for
+  international names).
+
 ## Options
 
 | Option | Default | Meaning |
@@ -122,7 +175,7 @@ Metrics, on Keycloak's management port when `metrics-enabled` is on, tagged by r
 | `batch-size` | `50` | The most rows one batch claims |
 | `threads` | `4` | Sender threads per node |
 | `lease-ms` | `60000` | How long a claim lasts; more than twice `send-timeout-ms` |
-| `send-timeout-ms` | `10000` | The longest one send is expected to take; keep it no lower than the transport's own timeout |
+| `send-timeout-ms` | `10000` | The deadline of one realm's send; what is not sent by then is retried |
 | `max-attempts` | `20` | Attempts before an event is dead (about 3 days with the backoff) |
 | `retention-days` | `7` | Days dead events are kept |
 | `max-rows-per-realm` | `100000` | The bound on a realm's pending events |

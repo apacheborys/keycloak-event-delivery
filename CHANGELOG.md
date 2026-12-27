@@ -23,3 +23,10 @@ All notable changes to this project are documented here. The format follows
   or the target's hint), or dead after `max-attempts`. A circuit breaker pauses a failing realm for 60 s.
   Housekeeping deletes old dead rows and rows of deleted realms, and bounds each realm's pending rows.
 - Metrics: delivered, retried, dead and dropped counters, and the outbox depth gauge, per realm.
+- Transport SPI: `send` takes the deadline by which the dispatcher needs the results.
+- Core: the `http` transport. One signed POST per event (`X-Keycloak-Signature`, HMAC-SHA256 with a timestamp;
+  test vectors in `docs/signature-vectors.json`); 2xx delivered, 408/429/5xx retried with `Retry-After`, other
+  statuses dead; redirects not followed. The operator policy (`allowed-hosts`, `allow-private-addresses`,
+  `require-https`) is checked on save and before each send, against the address actually connected to.
+- Core: the database is identified at the first write, so on Keycloak 26.0 with a fresh database the PostgreSQL
+  timeouts apply without a restart. Batches that fail while Keycloak starts are logged as warnings.

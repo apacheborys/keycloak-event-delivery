@@ -5,6 +5,7 @@ import io.github.apacheborys.keycloak.events.dispatch.OutboxStore.Settled;
 import io.github.apacheborys.keycloak.events.transport.DeliveryResult;
 import io.github.apacheborys.keycloak.events.transport.OutboxMessage;
 import jakarta.persistence.EntityManager;
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -54,7 +55,7 @@ class Dispatcher {
     interface Target {
         String realmName();
 
-        List<DeliveryResult> send(List<OutboxMessage> messages);
+        List<DeliveryResult> send(List<OutboxMessage> messages, Instant deadline);
     }
 
     private final Transactions transactions;
@@ -67,6 +68,13 @@ class Dispatcher {
     private final LongSupplier clock;
     private final String node;
     private final AtomicBoolean running = new AtomicBoolean();
+    private final long quietUntil;
+
+    /**
+     * While Keycloak starts, the outbox table may not exist yet (on 26.0 the schema is updated
+     * after this extension starts), so a failing batch is logged as a warning, not an error.
+     */
+    static final long STARTUP_GRACE_MS = 120_000;
 
     Dispatcher(
             Transactions transactions,
@@ -87,6 +95,7 @@ class Dispatcher {
         this.senders = senders;
         this.clock = clock;
         this.node = node;
+        this.quietUntil = clock.getAsLong() + STARTUP_GRACE_MS;
     }
 
     /** Starts a batch unless one is running; returns at once, so the timer never waits. */
@@ -100,7 +109,12 @@ class Dispatcher {
                         try {
                             runBatch();
                         } catch (RuntimeException e) {
-                            LOG.errorf("Event delivery batch failed: %s", e);
+                            if (clock.getAsLong() < quietUntil) {
+                                LOG.warnf(
+                                        "Event delivery batch failed while Keycloak starts: %s", e);
+                            } else {
+                                LOG.errorf("Event delivery batch failed: %s", e);
+                            }
                         } finally {
                             running.set(false);
                         }
@@ -109,6 +123,16 @@ class Dispatcher {
             // The dispatcher is stopping.
             running.set(false);
         }
+    }
+
+    /**
+     * When a send must return: one send timeout from its start, and never later than one send
+     * timeout before the lease ends, which leaves time to settle.
+     */
+    private Instant deadline(long leaseUntil) {
+        long sendTimeout = options.sendTimeoutMs();
+        return Instant.ofEpochMilli(
+                Math.min(clock.getAsLong() + sendTimeout, leaseUntil - sendTimeout));
     }
 
     /** One batch: claim, send, settle. Returns the number of rows claimed. */
@@ -130,7 +154,9 @@ class Dispatcher {
                         return;
                     }
                     Target target = batch.targets().get(realmId);
-                    started.put(realmId, senders.submit(() -> target.send(messages)));
+                    started.put(
+                            realmId,
+                            senders.submit(() -> target.send(messages, deadline(leaseUntil))));
                 });
         Map<String, DeliveryResult> results = new HashMap<>();
         List<String> unknown = new ArrayList<>();

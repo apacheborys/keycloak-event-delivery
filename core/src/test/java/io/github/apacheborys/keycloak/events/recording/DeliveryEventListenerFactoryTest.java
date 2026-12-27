@@ -1,7 +1,6 @@
 package io.github.apacheborys.keycloak.events.recording;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -12,6 +11,7 @@ import static org.mockito.Mockito.withSettings;
 import java.sql.Connection;
 import java.sql.DatabaseMetaData;
 import java.sql.SQLException;
+import java.util.Optional;
 import org.junit.jupiter.api.Test;
 import org.keycloak.Config;
 import org.keycloak.connections.jpa.JpaConnectionProvider;
@@ -64,22 +64,26 @@ class DeliveryEventListenerFactoryTest {
 
     @Test
     void identifiesPostgres() throws SQLException {
-        assertTrue(DeliveryEventListenerFactory.isPostgres(database("PostgreSQL")));
-        assertFalse(DeliveryEventListenerFactory.isPostgres(database("MySQL")));
+        assertEquals(
+                Optional.of(true),
+                DeliveryEventListenerFactory.identifyPostgres(database("PostgreSQL")));
+        assertEquals(
+                Optional.of(false),
+                DeliveryEventListenerFactory.identifyPostgres(database("MySQL")));
     }
 
     @Test
-    void fallsBackWhenTheDatabaseIsUnknown() throws SQLException {
+    void saysNothingWhileTheDatabaseIsNotReady() throws SQLException {
         KeycloakSessionFactory broken = database("x");
         JpaConnectionProviderFactory jpa =
                 (JpaConnectionProviderFactory)
                         broken.getProviderFactory(JpaConnectionProvider.class);
         when(jpa.getConnection()).thenThrow(new IllegalStateException("no pool"));
-        assertFalse(DeliveryEventListenerFactory.isPostgres(broken));
+        assertEquals(Optional.empty(), DeliveryEventListenerFactory.identifyPostgres(broken));
         KeycloakSessionFactory other = mock(KeycloakSessionFactory.class);
         ProviderFactory<?> notJpa = mock(ProviderFactory.class);
         when(other.getProviderFactory(JpaConnectionProvider.class)).thenAnswer(i -> notJpa);
-        assertFalse(DeliveryEventListenerFactory.isPostgres(other));
+        assertEquals(Optional.of(false), DeliveryEventListenerFactory.identifyPostgres(other));
     }
 
     @Test

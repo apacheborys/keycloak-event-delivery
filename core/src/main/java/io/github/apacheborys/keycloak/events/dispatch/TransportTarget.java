@@ -7,6 +7,7 @@ import io.github.apacheborys.keycloak.events.transport.InvalidSettingsException;
 import io.github.apacheborys.keycloak.events.transport.OperatorPolicy;
 import io.github.apacheborys.keycloak.events.transport.OutboxMessage;
 import io.github.apacheborys.keycloak.events.transport.RealmDeliverySettings;
+import java.time.Instant;
 import java.util.List;
 import java.util.function.Supplier;
 import org.keycloak.models.KeycloakSession;
@@ -24,7 +25,7 @@ record TransportTarget(
         implements Dispatcher.Target {
 
     @Override
-    public List<DeliveryResult> send(List<OutboxMessage> messages) {
+    public List<DeliveryResult> send(List<OutboxMessage> messages, Instant deadline) {
         try {
             factory.validate(settings, policy);
         } catch (InvalidSettingsException e) {
@@ -33,7 +34,7 @@ record TransportTarget(
         try (KeycloakSession session = sessions.get()) {
             DeliveryTransport transport = factory.create(session);
             try {
-                return transport.send(settings, messages);
+                return transport.send(settings, messages, deadline);
             } finally {
                 transport.close();
             }

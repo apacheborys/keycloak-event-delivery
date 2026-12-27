@@ -1,6 +1,7 @@
 package io.github.apacheborys.keycloak.events.recording;
 
 import jakarta.persistence.EntityManager;
+import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import org.jboss.logging.Logger;
 import org.keycloak.connections.jpa.JpaConnectionProvider;
@@ -24,13 +25,13 @@ class OutboxWriter {
 
     private final NewTransaction newTransaction;
     private final int timeoutMs;
-    private final boolean postgres;
+    private final BooleanSupplier postgres;
     private final RecordingMetrics metrics;
 
     OutboxWriter(
             NewTransaction newTransaction,
             int timeoutMs,
-            boolean postgres,
+            BooleanSupplier postgres,
             RecordingMetrics metrics) {
         this.newTransaction = newTransaction;
         this.timeoutMs = timeoutMs;
@@ -68,7 +69,7 @@ class OutboxWriter {
                     session -> {
                         EntityManager em =
                                 session.getProvider(JpaConnectionProvider.class).getEntityManager();
-                        OutboxInsert.insert(em, row, timeoutMs, postgres);
+                        OutboxInsert.insert(em, row, timeoutMs, postgres.getAsBoolean());
                     });
             metrics.recorded(realmName);
         } catch (RuntimeException e) {

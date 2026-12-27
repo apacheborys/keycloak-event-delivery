@@ -22,6 +22,7 @@
 
   <modules>
     <module>core</module>
+    <module>transport-aws-sqs</module>
   </modules>
 
   <properties>
@@ -33,6 +34,8 @@
     <mockito.version>5.14.2</mockito.version>
     <!-- Keycloak ships Micrometer at run time; the extension compiles against the API only. -->
     <micrometer.version>1.13.5</micrometer.version>
+    <!-- Shaded into the aws-sqs jar (TDD-004 §4.1); osv-scanner checks it in local CI. -->
+    <awssdk.version>2.46.7</awssdk.version>
     <!-- 1.28.0 is the last release that runs on Java 17, the build JDK. -->
     <google-java-format.version>1.28.0</google-java-format.version>
     <!-- Raise these when coverage grows; never lower them. -->
@@ -100,6 +103,11 @@
           <groupId>org.apache.maven.plugins</groupId>
           <artifactId>maven-deploy-plugin</artifactId>
           <version>3.1.4</version>
+        </plugin>
+        <plugin>
+          <groupId>org.apache.maven.plugins</groupId>
+          <artifactId>maven-shade-plugin</artifactId>
+          <version>3.6.2</version>
         </plugin>
         <plugin>
           <groupId>org.apache.maven.plugins</groupId>

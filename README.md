@@ -17,10 +17,11 @@ Status: in development (milestone M6). Nothing is released yet.
 | Module | Jar | Contents |
 |---|---|---|
 | `core` | `keycloak-event-delivery-<v>.jar` | The transport SPI (`event-delivery-transport`), the realm settings, the listener, the outbox, the dispatcher and the `http` transport |
-| `transport-aws-sqs` (to come) | `keycloak-event-delivery-aws-sqs-<v>.jar` | SQS transport, AWS SDK shaded |
+| `transport-aws-sqs` | `keycloak-event-delivery-aws-sqs-<v>.jar` | The `aws-sqs` transport, with the AWS SDK shaded (about 5.5 MB) |
 | `transport-gcp-pubsub` (to come) | `keycloak-event-delivery-gcp-pubsub-<v>.jar` | Pub/Sub transport, Google auth library shaded |
 
-The core has no third-party dependencies. A new target is a new jar that implements the SPI.
+The core has no third-party dependencies. A new target is a new jar that implements the SPI. A transport jar shades
+its dependencies under `io.github.apacheborys.keycloak.events.shaded`, so they cannot clash with Keycloak's.
 
 ## Install
 
@@ -166,9 +167,73 @@ Set them with `KC_SPI_EVENT_DELIVERY_TRANSPORT_HTTP_ALLOWED_HOSTS` and so on, on
 - **DNS rebinding.** The host is resolved again before each send, and the connection goes to an address that
   passes the policy. The `Host` header and the TLS server name stay the URL's host, and the certificate is
   checked against it.
-- **Trust.** Certificates are checked against the JVM's default trust store.
+- **Trust.** Certificates are checked against the JVM's default trust store, which Keycloak's `truststore-paths`
+  feeds: a private CA added there is trusted, and nothing else changes.
 - **No user info.** A URL with a user name or password is refused; the host must be ASCII (punycode for
   international names).
+
+## AWS SQS transport
+
+The `aws-sqs` transport, in its own jar, sends each event as one SQS message.
+
+| Realm field | Meaning |
+|---|---|
+| `aws-sqs.queueUrl` | `https://sqs.<region>.amazonaws.com/<account id>/<queue name>`; a name ending in `.fifo` is a FIFO queue |
+| `aws-sqs.region` | The queue's region, such as `eu-west-1`; it must match the URL |
+
+**The message.** `SendMessageBatch`, ten messages per call. The body is the envelope; message attributes
+`eventId`, `type`, `realm` and `occurredAt` (strings) allow routing and filtering without parsing it. On a FIFO
+queue the message group is the user id (the realm id for an event without one), so each user's events arrive in
+order, and the deduplication id is the event id, so a resend within SQS's 5-minute window is dropped. On a
+standard queue, order and single delivery are not guaranteed: deduplicate by `eventId`, as for the webhook.
+
+**The answer.**
+
+| Answer | Result |
+|---|---|
+| The entry succeeded | Delivered |
+| A failed entry with `SenderFault` (for example an invalid body) | Dead |
+| A failed entry without `SenderFault` | Retry |
+| Throttling, 5xx, a timeout, SQS not reached | Retry |
+| 403, `AccessDenied`, a queue that does not exist | Dead |
+| Another error | Retry |
+
+- On a FIFO queue, after a call with a retry the rest of the batch waits for the next round, so order holds.
+- Timeouts: 2 s to connect, 5 s per read, and the whole call never past the send's deadline. The SDK's own
+  retries are off: the dispatcher's backoff applies.
+- `LAST_ERROR` and the logs carry the status and the error code (`SQS 503 ServiceUnavailable`), never the body.
+
+**Credentials.** Only the AWS default chain of the Keycloak server: environment variables, web identity (EKS
+IRSA, EKS Pod Identity), the ECS task role, the EC2 instance profile, or a profile in `~/.aws`. A realm
+administrator cannot enter keys, and the realm settings hold none. Give the server's role only this:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Effect": "Allow",
+      "Action": "sqs:SendMessage",
+      "Resource": "arn:aws:sqs:eu-west-1:123456789012:keycloak-events.fifo"
+    }
+  ]
+}
+```
+
+`SendMessageBatch` is authorised by `sqs:SendMessage`. A queue encrypted with a customer managed KMS key also
+needs `kms:GenerateDataKey` and `kms:Decrypt` on that key.
+
+**Operator policy.** Options of the `event-delivery-transport` SPI, provider `aws-sqs`, checked when the settings
+are saved and again before each send:
+
+| Option | Default | Meaning |
+|---|---|---|
+| `allowed-accounts` | empty: any account | Comma-separated AWS account ids a queue may belong to |
+| `allowed-regions` | empty: any region | Comma-separated regions a queue may be in |
+| `endpoint-override` | none | An SQS-compatible endpoint such as ElasticMQ, for tests. Queue URLs must then use its scheme, host and port |
+
+Set them with `KC_SPI_EVENT_DELIVERY_TRANSPORT_AWS_SQS_ALLOWED_ACCOUNTS` and so on. Without
+`endpoint-override`, a queue URL must be an AWS SQS URL over `https`, so a realm cannot send events elsewhere.
 
 ## Options
 
@@ -200,7 +265,7 @@ such as `KC_SPI_EVENTS_LISTENER_EVENT_DELIVERY_OUTBOX_TIMEOUT_MS` or `…_BATCH_
 ## Build
 
 ```sh
-./mvnw verify                                 # oldest supported Keycloak (26.0.5)
+./mvnw verify                                 # oldest supported Keycloak (26.0.5); every module
 ./mvnw verify -Dkeycloak.version=26.8.4       # latest supported Keycloak
 ./mvnw spotless:apply                         # fix formatting
 ```
@@ -230,7 +295,7 @@ GitHub Actions minutes are exhausted, so CI runs locally: `make test REPO=keyclo
 - [EPIC-008](https://github.com/apacheborys/keycloak-cluster/blob/main/docs/backlog/epics/EPIC-008-keycloak-event-webhooks.md):
   delivery.
 
-Receivers for PHP, once released:
+Receivers for PHP (an SQS worker can hand each message body to the same handler):
 - [`keycloak-php-client`](https://github.com/apacheborys/keycloak-php-client): signature check and typed events;
 - [`symfony-keycloak-bundle`](https://github.com/apacheborys/symfony-keycloak-bundle): webhook route and catch-up.
 

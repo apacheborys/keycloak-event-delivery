@@ -30,5 +30,10 @@ All notable changes to this project are documented here. The format follows
   `require-https`) is checked on save and before each send, against the address actually connected to.
 - Core: the database is identified at the first write, so on Keycloak 26.0 with a fresh database the PostgreSQL
   timeouts apply without a restart. Batches that fail while Keycloak starts are logged as warnings.
+- `transport-aws-sqs`: the `aws-sqs` transport, a jar of its own with the AWS SDK shaded. `SendMessageBatch`
+  with the envelope as body and `eventId`, `type`, `realm`, `occurredAt` attributes; on a FIFO queue the user id
+  as message group and the event id as deduplication id. Credentials only from the AWS default chain. Operator
+  policy `allowed-accounts`, `allowed-regions` and `endpoint-override`; queue URLs outside AWS are refused unless
+  the operator sets an endpoint.
 - Docs: mapping vectors (`docs/mapping-vectors.json`), stored Keycloak events in and envelopes out, shared with the
   PHP client's stored-event mapper.

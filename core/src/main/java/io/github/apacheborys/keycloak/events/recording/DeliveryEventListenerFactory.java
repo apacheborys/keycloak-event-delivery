@@ -1,8 +1,11 @@
 package io.github.apacheborys.keycloak.events.recording;
 
+import io.github.apacheborys.keycloak.events.dispatch.DispatcherOptions;
+import io.github.apacheborys.keycloak.events.dispatch.EventDispatch;
 import io.github.apacheborys.keycloak.events.settings.EventDeliveryTab;
 import java.sql.Connection;
 import java.sql.SQLException;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import org.jboss.logging.Logger;
@@ -18,8 +21,9 @@ import org.keycloak.provider.ProviderConfigProperty;
 import org.keycloak.provider.ProviderConfigurationBuilder;
 
 /**
- * Registers the listener as {@code event-delivery}. Option: {@code outbox-timeout-ms} (default
- * 200), the statement and lock timeout of the outbox insert.
+ * Registers the listener as {@code event-delivery} and starts the dispatcher. Options: {@code
+ * outbox-timeout-ms} (default 200), the statement and lock timeout of the outbox insert, and the
+ * dispatcher's options ({@link DispatcherOptions}).
  */
 public class DeliveryEventListenerFactory implements EventListenerProviderFactory {
 
@@ -29,7 +33,9 @@ public class DeliveryEventListenerFactory implements EventListenerProviderFactor
     private static final Logger LOG = Logger.getLogger(DeliveryEventListenerFactory.class);
 
     private volatile int timeoutMs = DEFAULT_TIMEOUT_MS;
+    private volatile DispatcherOptions dispatcherOptions = DispatcherOptions.DEFAULTS;
     private volatile OutboxWriter writer;
+    private volatile EventDispatch dispatch;
 
     @Override
     public String getId() {
@@ -47,6 +53,7 @@ public class DeliveryEventListenerFactory implements EventListenerProviderFactor
     @Override
     public void init(Config.Scope config) {
         timeoutMs = timeout(config.getInt(TIMEOUT_OPTION, DEFAULT_TIMEOUT_MS));
+        dispatcherOptions = DispatcherOptions.from(config);
     }
 
     static int timeout(int value) {
@@ -58,6 +65,11 @@ public class DeliveryEventListenerFactory implements EventListenerProviderFactor
 
     @Override
     public void postInit(KeycloakSessionFactory factory) {
+        startRecording(factory);
+        dispatch = EventDispatch.start(factory, dispatcherOptions);
+    }
+
+    void startRecording(KeycloakSessionFactory factory) {
         boolean postgres = isPostgres(factory);
         writer =
                 new OutboxWriter(
@@ -93,18 +105,26 @@ public class DeliveryEventListenerFactory implements EventListenerProviderFactor
 
     @Override
     public List<ProviderConfigProperty> getConfigMetadata() {
-        return ProviderConfigurationBuilder.create()
-                .property()
-                .name(TIMEOUT_OPTION)
-                .type(ProviderConfigProperty.STRING_TYPE)
-                .defaultValue(DEFAULT_TIMEOUT_MS)
-                .helpText("Statement and lock timeout of the outbox insert, in milliseconds.")
-                .add()
-                .build();
+        List<ProviderConfigProperty> options = new ArrayList<>();
+        options.addAll(
+                ProviderConfigurationBuilder.create()
+                        .property()
+                        .name(TIMEOUT_OPTION)
+                        .type(ProviderConfigProperty.STRING_TYPE)
+                        .defaultValue(DEFAULT_TIMEOUT_MS)
+                        .helpText(
+                                "Statement and lock timeout of the outbox insert, in milliseconds.")
+                        .add()
+                        .build());
+        options.addAll(DispatcherOptions.metadata());
+        return options;
     }
 
     @Override
     public void close() {
-        // Nothing to release.
+        EventDispatch running = dispatch;
+        if (running != null) {
+            running.stop();
+        }
     }
 }

@@ -16,7 +16,7 @@ Status: in development (milestone M6). Nothing is released yet.
 
 | Module | Jar | Contents |
 |---|---|---|
-| `core` | `keycloak-event-delivery-<v>.jar` | Today: the transport SPI (`event-delivery-transport`), the realm settings, the listener and the outbox. To come: dispatcher, `http` transport |
+| `core` | `keycloak-event-delivery-<v>.jar` | Today: the transport SPI (`event-delivery-transport`), the realm settings, the listener, the outbox and the dispatcher. To come: the `http` transport |
 | `transport-aws-sqs` (to come) | `keycloak-event-delivery-aws-sqs-<v>.jar` | SQS transport, AWS SDK shaded |
 | `transport-gcp-pubsub` (to come) | `keycloak-event-delivery-gcp-pubsub-<v>.jar` | Pub/Sub transport, Google auth library shaded |
 
@@ -87,17 +87,49 @@ Recording never slows a request down or makes it fail:
 - if the insert fails (table locked, missing or full), the request still succeeds. The failure is logged at
   ERROR with the event id and type, never the payload, and counted.
 
-Metrics, on Keycloak's management port when `metrics-enabled` is on: `event_delivery_recorded_total` and
-`event_delivery_record_failures_total`, tagged by realm.
+## Delivery
+
+A background dispatcher on every node sends the recorded events through the realm's transport:
+- **Claim.** Every `interval-ms`, a node claims up to `batch-size` due rows with a lease (`lease-ms`), skipping
+  rows another node holds (`SKIP LOCKED`). Nodes share the work; a row has one owner at a time.
+- **Send.** Outside any transaction, on `threads` sender threads, one call per realm. No send starts later than
+  two `send-timeout-ms` before the lease ends; such rows are released and claimed again.
+- **Settle.** Delivered rows are deleted. A retry is due again after a full-jitter backoff (at most 15 minutes,
+  or the target's own hint). After `max-attempts` attempts, or a permanent refusal, the row is `DEAD` and an
+  ERROR is logged.
+- **Circuit breaker.** After 5 retries in a row, a realm is paused for 60 s on that node; the next batch probes.
+- **A node that dies** mid-send leaves its lease, and another node sends the rows once it expires. Delivery is at
+  least once: receivers deduplicate by the envelope `id`.
+- **Housekeeping**, every minute: dead rows older than `retention-days` are deleted, rows of deleted realms too,
+  and a realm with more than `max-rows-per-realm` pending rows loses its oldest ones (logged at ERROR and
+  counted). The reconcile repairs what they carried.
+- A realm with delivery off is not sent; its rows wait, or age out.
+- Settings that no longer pass the transport's checks (for example after the operator narrows a policy) are
+  retried like a failing target, and go dead after `max-attempts`.
+- The claim relies on Hibernate's `SKIP LOCKED` for each database. It is tested on PostgreSQL.
+
+Metrics, on Keycloak's management port when `metrics-enabled` is on, tagged by realm:
+`event_delivery_recorded_total`, `event_delivery_record_failures_total`, `event_delivery_delivered_total`,
+`event_delivery_retried_total`, `event_delivery_dead_total`, `event_delivery_dropped_total`, and the gauge
+`event_delivery_outbox_depth` (pending rows, refreshed every minute; each node reports the same value).
 
 ## Options
 
 | Option | Default | Meaning |
 |---|---|---|
-| `outbox-timeout-ms` of the `events-listener` SPI, provider `event-delivery` | `200` | Statement and lock timeout of the outbox insert, in ms |
+| `outbox-timeout-ms` | `200` | Statement and lock timeout of the outbox insert |
+| `interval-ms` | `2000` | How often a node looks for due rows |
+| `batch-size` | `50` | The most rows one batch claims |
+| `threads` | `4` | Sender threads per node |
+| `lease-ms` | `60000` | How long a claim lasts; more than twice `send-timeout-ms` |
+| `send-timeout-ms` | `10000` | The longest one send is expected to take; keep it no lower than the transport's own timeout |
+| `max-attempts` | `20` | Attempts before an event is dead (about 3 days with the backoff) |
+| `retention-days` | `7` | Days dead events are kept |
+| `max-rows-per-realm` | `100000` | The bound on a realm's pending events |
 
-Set it with the environment variable `KC_SPI_EVENTS_LISTENER_EVENT_DELIVERY_OUTBOX_TIMEOUT_MS`, which works on
-26.0 and 26.8, or with the matching CLI option.
+All are options of the `events-listener` SPI, provider `event-delivery`. Set them with environment variables
+such as `KC_SPI_EVENTS_LISTENER_EVENT_DELIVERY_OUTBOX_TIMEOUT_MS` or `…_BATCH_SIZE`, which work on 26.0 and
+26.8, or with the matching CLI options.
 
 ## Uninstall
 

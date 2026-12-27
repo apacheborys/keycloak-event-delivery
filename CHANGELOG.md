@@ -30,3 +30,5 @@ All notable changes to this project are documented here. The format follows
   `require-https`) is checked on save and before each send, against the address actually connected to.
 - Core: the database is identified at the first write, so on Keycloak 26.0 with a fresh database the PostgreSQL
   timeouts apply without a restart. Batches that fail while Keycloak starts are logged as warnings.
+- Docs: mapping vectors (`docs/mapping-vectors.json`), stored Keycloak events in and envelopes out, shared with the
+  PHP client's stored-event mapper.

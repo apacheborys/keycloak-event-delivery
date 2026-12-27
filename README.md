@@ -83,6 +83,10 @@ User and admin events about users, mapped to [envelope v1](docs/envelope-v1.json
 values: no emails, names or previous values. Its `id` is Keycloak's own event id, the same one Keycloak's stored
 events carry, so a receiver can deduplicate events that reach it twice.
 
+[docs/mapping-vectors.json](docs/mapping-vectors.json) gives Keycloak events, as its Admin API returns them, with the
+envelope each must produce (or none). The listener's tests and the PHP client's stored-event mapper both check
+against it, so an event that arrives by push and the same event read back from Keycloak's store look the same.
+
 Recording never slows a request down or makes it fail:
 - the row is written after the change commits, in a transaction of its own; a rolled-back change records
   nothing;

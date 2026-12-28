@@ -5,6 +5,21 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Order per user. A user's events could arrive out of order on every transport: a retried event was overtaken by
+  the user's next one, and two nodes could send a user's events at once. The dispatcher now claims rows oldest
+  first, and holds a user's row while an earlier row of that user is pending outside the claim. A failing event
+  holds that user's later events until it is delivered or dead. (keycloak-cluster post-M6 audit B1, TASK-068.)
+- `aws-sqs`: on a FIFO queue a call carries at most one event per message group, so SQS refusing one entry of a
+  call cannot swap two of a user's events.
+
+### Changed
+
+- Schema: two indexes on `EVD_OUTBOX`, added by new changeSets (`evd-outbox-2`, `evd-outbox-3`): realm, user and
+  creation time for the order check, and status and creation time for the oldest-first claim. With 100 000
+  pending rows the claim takes 0.4 ms (PostgreSQL 17).
+
 ## [0.1.0] - 2026-12-27
 
 ### Added

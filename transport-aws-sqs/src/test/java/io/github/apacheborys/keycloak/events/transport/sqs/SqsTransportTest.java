@@ -377,6 +377,77 @@ class SqsTransportTest {
     }
 
     @Test
+    void onAFifoQueueACallHoldsOneEventPerUser() {
+        List<OutboxMessage> batch =
+                List.of(
+                        message("a1", "alice"),
+                        message("b1", "bob"),
+                        message("a2", "alice"),
+                        message("c1", "carol"),
+                        message("a3", "alice"));
+
+        List<List<String>> fifo =
+                SqsTransport.chunks(batch, true).stream()
+                        .map(c -> c.stream().map(OutboxMessage::id).toList())
+                        .toList();
+        List<List<String>> standard =
+                SqsTransport.chunks(batch, false).stream()
+                        .map(c -> c.stream().map(OutboxMessage::id).toList())
+                        .toList();
+
+        assertEquals(List.of(List.of("a1", "b1"), List.of("a2", "c1"), List.of("a3")), fifo);
+        assertEquals(List.of(List.of("a1", "b1", "a2", "c1", "a3")), standard);
+        assertEquals(3, SqsTransport.chunks(messages(25), true).size());
+    }
+
+    @Test
+    void onAFifoQueueAUsersNextEventWaitsWhenItsEarlierOneIsRefused() {
+        when(client.sendMessageBatch(any(SendMessageBatchRequest.class)))
+                .thenAnswer(
+                        i -> {
+                            SendMessageBatchRequest request = i.getArgument(0);
+                            return SendMessageBatchResponse.builder()
+                                    .failed(
+                                            BatchResultErrorEntry.builder()
+                                                    .id("m0")
+                                                    .code("InternalError")
+                                                    .senderFault(false)
+                                                    .build())
+                                    .successful(
+                                            request.entries().stream()
+                                                    .skip(1)
+                                                    .map(
+                                                            e ->
+                                                                    SendMessageBatchResultEntry
+                                                                            .builder()
+                                                                            .id(e.id())
+                                                                            .messageId("x")
+                                                                            .build())
+                                                    .toList())
+                                    .build();
+                        });
+
+        List<DeliveryResult> results =
+                transport.send(
+                        settings(QUEUE + ".fifo"),
+                        List.of(
+                                message("a1", "alice"),
+                                message("b1", "bob"),
+                                message("a2", "alice")),
+                        DEADLINE);
+
+        verify(client, times(1)).sendMessageBatch(any(SendMessageBatchRequest.class));
+        assertEquals(
+                new DeliveryResult.Retry("a1", "SQS refused the message: InternalError"),
+                results.get(0));
+        assertEquals(new DeliveryResult.Delivered("b1"), results.get(1));
+        assertEquals(
+                new DeliveryResult.Retry(
+                        "a2", "not sent: an earlier event to this FIFO queue failed"),
+                results.get(2));
+    }
+
+    @Test
     void onAFifoQueueALastChunkRetryNeedsNoWaiting() {
         when(client.sendMessageBatch(any(SendMessageBatchRequest.class)))
                 .thenAnswer(i -> allAccepted(i.getArgument(0)))

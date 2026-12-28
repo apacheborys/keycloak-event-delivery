@@ -68,10 +68,71 @@ class OutboxStoreTest {
         verify(q).setParameter("now", 5L);
     }
 
+    private static OutboxEntity row(String id, String userId, long createdAt) {
+        OutboxEntity e = entity(id, null, 0);
+        e.userId = userId;
+        e.createdAt = createdAt;
+        return e;
+    }
+
+    @Test
+    void claimsOldestFirstAndHoldsRowsBehindAWaitingOne() {
+        TypedQuery<OutboxEntity> q = typed(OutboxEntity.class, List.of());
+        store.claim(em, Set.of("r1"), 1_000, "node-a", 60_000, 50);
+        org.mockito.ArgumentCaptor<String> jpql = org.mockito.ArgumentCaptor.forClass(String.class);
+        verify(em).createQuery(jpql.capture(), eq(OutboxEntity.class));
+        assertTrue(jpql.getValue().endsWith(" order by o.createdAt, o.id"), jpql.getValue());
+        assertTrue(
+                jpql.getValue()
+                        .contains(
+                                "e.userId = o.userId and e.status = 'PENDING'"
+                                        + " and e.createdAt < o.createdAt"
+                                        + " and (e.nextAttemptAt > :now"
+                                        + " or (e.leaseUntil is not null and e.leaseUntil >="
+                                        + " :now))"),
+                jpql.getValue());
+        verify(q).setParameter("now", 1_000L);
+    }
+
+    @Test
+    void dropsRowsThatWouldOvertakeAnEarlierRowOutsideTheClaim() {
+        // Another node locked a1 a moment ago, so skip-locked hid it: a2 and a3 must wait.
+        TypedQuery<Object[]> earliest =
+                typed(Object[].class, List.<Object[]>of(new Object[] {"r1", "alice", 10L}));
+        List<OutboxEntity> rows =
+                List.of(
+                        row("a2", "alice", 20),
+                        row("b1", "bob", 21),
+                        row("a3", "alice", 22),
+                        row("r", null, 23));
+
+        List<OutboxEntity> kept = OutboxStore.withoutOvertaking(em, rows);
+
+        assertEquals(List.of("b1", "r"), kept.stream().map(e -> e.id).toList());
+        verify(earliest).setParameter("users", Set.of("alice", "bob"));
+        verify(earliest).setParameter("ids", List.of("a2", "b1", "a3", "r"));
+    }
+
+    @Test
+    void keepsRowsRecordedInTheSameMillisecondAsTheEarliestOutside() {
+        typed(Object[].class, List.<Object[]>of(new Object[] {"r1", "alice", 20L}));
+        List<OutboxEntity> kept =
+                OutboxStore.withoutOvertaking(em, List.of(row("a2", "alice", 20)));
+        assertEquals(1, kept.size());
+    }
+
+    @Test
+    void asksNothingWhenNoClaimedRowHasAUser() {
+        List<OutboxEntity> rows = List.of(row("r", null, 1));
+        assertEquals(rows, OutboxStore.withoutOvertaking(em, rows));
+        verifyNoInteractions(em);
+    }
+
     @Test
     void claimsWithSkipLockedAndLeases() {
         OutboxEntity row = entity("m1", null, 1);
         TypedQuery<OutboxEntity> q = typed(OutboxEntity.class, List.of(row));
+        typed(Object[].class, List.of());
         var claimed = store.claim(em, Set.of("r1"), 1_000, "node-a", 60_000, 50);
         verify(q).setLockMode(LockModeType.PESSIMISTIC_WRITE);
         verify(q).setHint("jakarta.persistence.lock.timeout", OutboxStore.SKIP_LOCKED);

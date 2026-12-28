@@ -10,6 +10,7 @@ import java.time.Duration;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
@@ -72,27 +73,57 @@ final class SqsTransport implements DeliveryTransport {
             return retryAll(batch, 0, "no SQS client: " + e.getClass().getSimpleName());
         }
         List<DeliveryResult> results = new ArrayList<>(batch.size());
-        for (int from = 0; from < batch.size(); from += MAX_ENTRIES) {
+        List<List<OutboxMessage>> chunks = chunks(batch, queue.fifo());
+        int from = 0;
+        for (List<OutboxMessage> chunk : chunks) {
             Duration remaining = Duration.between(clock.get(), deadline);
             if (remaining.isNegative() || remaining.isZero()) {
                 results.addAll(retryAll(batch, from, "not sent: the time budget ran out"));
                 break;
             }
-            List<OutboxMessage> chunk =
-                    batch.subList(from, Math.min(batch.size(), from + MAX_ENTRIES));
             List<DeliveryResult> sent = send(client, queue, chunk, remaining);
             results.addAll(sent);
+            from += chunk.size();
             boolean retried = sent.stream().anyMatch(DeliveryResult.Retry.class::isInstance);
-            if (queue.fifo() && retried && from + MAX_ENTRIES < batch.size()) {
+            if (queue.fifo() && retried && from < batch.size()) {
                 results.addAll(
                         retryAll(
                                 batch,
-                                from + MAX_ENTRIES,
+                                from,
                                 "not sent: an earlier event to this FIFO queue failed"));
                 break;
             }
         }
         return results;
+    }
+
+    /**
+     * Ten messages per call. On a FIFO queue a call holds at most one message per group: SQS may
+     * refuse one entry of a call and take the next, so two of a user's events in one call could
+     * swap. The calls go one after another, and after one with a retry the rest wait.
+     */
+    static List<List<OutboxMessage>> chunks(List<OutboxMessage> batch, boolean fifo) {
+        List<List<OutboxMessage>> chunks = new ArrayList<>();
+        List<OutboxMessage> current = new ArrayList<>();
+        Set<String> groups = new HashSet<>();
+        for (OutboxMessage message : batch) {
+            String group = group(message);
+            if (current.size() == MAX_ENTRIES || (fifo && groups.contains(group))) {
+                chunks.add(current);
+                current = new ArrayList<>();
+                groups.clear();
+            }
+            current.add(message);
+            groups.add(group);
+        }
+        if (!current.isEmpty()) {
+            chunks.add(current);
+        }
+        return chunks;
+    }
+
+    private static String group(OutboxMessage message) {
+        return message.userId() != null ? message.userId() : message.realmId();
     }
 
     private List<DeliveryResult> send(
@@ -176,8 +207,7 @@ final class SqsTransport implements DeliveryTransport {
                         .messageBody(message.payload())
                         .messageAttributes(attributes);
         if (fifo) {
-            entry.messageGroupId(message.userId() != null ? message.userId() : message.realmId())
-                    .messageDeduplicationId(message.id());
+            entry.messageGroupId(group(message)).messageDeduplicationId(message.id());
         }
         return entry.build();
     }

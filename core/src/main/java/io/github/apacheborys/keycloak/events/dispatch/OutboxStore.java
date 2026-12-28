@@ -6,9 +6,12 @@ import jakarta.persistence.EntityManager;
 import jakarta.persistence.LockModeType;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Set;
 import java.util.function.DoubleSupplier;
 import java.util.stream.Collectors;
 
@@ -54,8 +57,22 @@ class OutboxStore {
     }
 
     /**
-     * Claims up to {@code limit} due rows of the given realms, skipping rows another node has
-     * locked, and leases them to this node.
+     * A user's row waits while an earlier row of the same user is pending and not due: in backoff,
+     * or leased to a node that is sending it (TDD-004 §4.3, per-user order). A dead row no longer
+     * holds the user's later rows. Rows without a user are never held.
+     */
+    private static final String NOT_HELD =
+            " and not exists (select 1 from OutboxEntity e where e.realmId = o.realmId"
+                    + " and e.userId = o.userId and e.status = 'PENDING'"
+                    + " and e.createdAt < o.createdAt"
+                    + " and (e.nextAttemptAt > :now"
+                    + " or (e.leaseUntil is not null and e.leaseUntil >= :now)))";
+
+    /**
+     * Claims up to {@code limit} due rows of the given realms, oldest first, skipping rows another
+     * node has locked, and leases them to this node. A user's row is not claimed while an earlier
+     * row of that user waits outside the claim, so each user's events are sent in the order they
+     * were recorded.
      */
     List<Claimed> claim(
             EntityManager em,
@@ -71,7 +88,9 @@ class OutboxStore {
                 em.createQuery(
                                 "select o from OutboxEntity o where"
                                         + DUE
-                                        + " and o.realmId in :realms order by o.nextAttemptAt",
+                                        + NOT_HELD
+                                        + " and o.realmId in :realms"
+                                        + " order by o.createdAt, o.id",
                                 OutboxEntity.class)
                         .setParameter("now", now)
                         .setParameter("realms", realmIds)
@@ -79,6 +98,7 @@ class OutboxStore {
                         .setLockMode(LockModeType.PESSIMISTIC_WRITE)
                         .setHint("jakarta.persistence.lock.timeout", SKIP_LOCKED)
                         .getResultList();
+        rows = withoutOvertaking(em, rows);
         List<Claimed> claimed = new ArrayList<>(rows.size());
         for (OutboxEntity row : rows) {
             row.leaseOwner = node;
@@ -95,6 +115,53 @@ class OutboxStore {
                                     row.attempts)));
         }
         return claimed;
+    }
+
+    /**
+     * Drops the rows that would overtake an earlier pending row of the same user that is not in
+     * this claim. The claim query already holds rows behind one in backoff or leased; this closes
+     * the race where another node has just locked the earlier row and skip-locked hid it from us.
+     */
+    static List<OutboxEntity> withoutOvertaking(EntityManager em, List<OutboxEntity> rows) {
+        Set<String> users = new HashSet<>();
+        Set<String> realms = new HashSet<>();
+        List<String> ids = new ArrayList<>(rows.size());
+        for (OutboxEntity row : rows) {
+            ids.add(row.id);
+            if (row.userId != null) {
+                users.add(row.userId);
+                realms.add(row.realmId);
+            }
+        }
+        if (users.isEmpty()) {
+            return rows;
+        }
+        Map<String, Long> earliestOutside = new HashMap<>();
+        em.createQuery(
+                        "select o.realmId, o.userId, min(o.createdAt) from OutboxEntity o"
+                                + " where o.status = 'PENDING' and o.realmId in :realms"
+                                + " and o.userId in :users and o.id not in :ids"
+                                + " group by o.realmId, o.userId",
+                        Object[].class)
+                .setParameter("realms", realms)
+                .setParameter("users", users)
+                .setParameter("ids", ids)
+                .getResultList()
+                .forEach(r -> earliestOutside.put(r[0] + "\0" + r[1], ((Number) r[2]).longValue()));
+        if (earliestOutside.isEmpty()) {
+            return rows;
+        }
+        List<OutboxEntity> kept = new ArrayList<>(rows.size());
+        for (OutboxEntity row : rows) {
+            Long earlier =
+                    row.userId == null
+                            ? null
+                            : earliestOutside.get(row.realmId + "\0" + row.userId);
+            if (earlier == null || row.createdAt <= earlier) {
+                kept.add(row);
+            }
+        }
+        return kept;
     }
 
     /**

@@ -99,8 +99,20 @@ Recording never slows a request down or makes it fail:
 ## Delivery
 
 A background dispatcher on every node sends the recorded events through the realm's transport:
-- **Claim.** Every `interval-ms`, a node claims up to `batch-size` due rows with a lease (`lease-ms`), skipping
-  rows another node holds (`SKIP LOCKED`). Nodes share the work; a row has one owner at a time.
+- **Claim.** Every `interval-ms`, a node claims up to `batch-size` due rows, oldest first, with a lease
+  (`lease-ms`), skipping rows another node holds (`SKIP LOCKED`). Nodes share the work; a row has one owner at a
+  time.
+- **Order per user.** A user's event is not claimed while an earlier event of the same user is still pending
+  outside the claim: waiting for a retry, or being sent by another node. Each user's events therefore leave in
+  the order they were recorded, from any node.
+  - The cost: an event that keeps failing holds that user's later events until it is delivered or goes dead
+    (`max-attempts`). A dead event no longer holds them, so the user's next events follow; the reconcile repairs
+    what the dead one carried.
+  - Other users' events are not held.
+  - "Recorded" means the time the node recorded the event, in milliseconds. Two events of one user in the same
+    millisecond, or on nodes whose clocks disagree by more than the gap between them, have no defined order.
+  - Events without a user are not ordered.
+  - Whether order survives the target is the target's business: see each transport.
 - **Send.** Outside any transaction, on `threads` sender threads, one call per realm. No send starts later than
   two `send-timeout-ms` before the lease ends; such rows are released and claimed again. Each send gets a
   deadline of `send-timeout-ms` (and at least one `send-timeout-ms` before the lease ends): events the transport
@@ -133,7 +145,8 @@ The `http` transport, in the core jar, posts each event to the realm's webhook U
 | `http.url` | The webhook URL. `https://` unless the operator allows `http://` |
 | `http.secret` | Signs each request. At least 16 characters, or a vault reference such as `${vault.events-secret}` |
 
-**The request.** One `POST` per event, in order, with the envelope as a JSON body and these headers:
+**The request.** One `POST` per event, a user's events in order (after a retry the rest of the batch waits), with
+the envelope as a JSON body and these headers:
 - `X-Keycloak-Event-Id`: the envelope `id`, for deduplication;
 - `X-Keycloak-Signature: t=<unix seconds>,v1=<hex HMAC-SHA256(secret, t + "." + body)>`. A receiver recomputes
   it over the raw body, compares in constant time, and refuses an old `t` (5 minutes is a good window).
@@ -198,7 +211,9 @@ standard queue, order and single delivery are not guaranteed: deduplicate by `ev
 | 403, `AccessDenied`, a queue that does not exist | Dead |
 | Another error | Retry |
 
-- On a FIFO queue, after a call with a retry the rest of the batch waits for the next round, so order holds.
+- On a FIFO queue, a call carries at most one event per message group: SQS may refuse one entry of a call and
+  take the next, which would swap two of a user's events. After a call with a retry the rest of the batch waits
+  for the next round. With the dispatcher's order per user, order holds.
 - Timeouts: 2 s to connect, 5 s per read, and the whole call never past the send's deadline. The SDK's own
   retries are off: the dispatcher's backoff applies.
 - `LAST_ERROR` and the logs carry the status and the error code (`SQS 503 ServiceUnavailable`), never the body.

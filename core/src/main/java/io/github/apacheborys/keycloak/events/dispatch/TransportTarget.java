@@ -10,6 +10,7 @@ import io.github.apacheborys.keycloak.events.transport.RealmDeliverySettings;
 import java.time.Instant;
 import java.util.List;
 import java.util.function.Supplier;
+import org.jboss.logging.Logger;
 import org.keycloak.models.KeycloakSession;
 
 /**
@@ -24,6 +25,8 @@ record TransportTarget(
         OperatorPolicy policy,
         Supplier<KeycloakSession> sessions)
         implements Dispatcher.Target {
+
+    private static final Logger LOG = Logger.getLogger(TransportTarget.class);
 
     @Override
     public List<DeliveryResult> send(List<OutboxMessage> messages, Instant deadline) {
@@ -40,6 +43,13 @@ record TransportTarget(
                 transport.close();
             }
         } catch (RuntimeException e) {
+            LOG.warnf(
+                    e,
+                    "Transport %s to %s of realm %s failed; %d events will be retried",
+                    factory.getId(),
+                    destinationName,
+                    realmName,
+                    messages.size());
             return retryAll(messages, "transport error: " + e.getClass().getSimpleName());
         }
     }

@@ -13,6 +13,8 @@ All notable changes to this project are documented here. The format follows
   delivered, ordered per user, retried, bounded and paused on its own, so one that is down never delays another.
 - Deleting a destination deletes its waiting events.
 - Metrics and log lines of delivery name the destination (`destination` tag).
+- A transport that throws is logged at WARN with the exception, the destination and the number of events retried;
+  before, only the retry reason "transport error: <class>" said so.
 
 ### Changed
 

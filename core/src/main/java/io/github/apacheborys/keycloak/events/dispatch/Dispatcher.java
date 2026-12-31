@@ -1,6 +1,7 @@
 package io.github.apacheborys.keycloak.events.dispatch;
 
 import io.github.apacheborys.keycloak.events.dispatch.OutboxStore.Claimed;
+import io.github.apacheborys.keycloak.events.dispatch.OutboxStore.Lane;
 import io.github.apacheborys.keycloak.events.dispatch.OutboxStore.Settled;
 import io.github.apacheborys.keycloak.events.transport.DeliveryResult;
 import io.github.apacheborys.keycloak.events.transport.OutboxMessage;
@@ -41,19 +42,32 @@ class Dispatcher {
     interface Work {
         EntityManager em();
 
-        /** The delivery target of each realm whose delivery is on and whose transport exists. */
-        Map<String, Target> targets(List<String> realmIds);
+        /**
+         * The delivery target of each destination that is enabled and whose transport exists, keyed
+         * by destination id.
+         */
+        Map<String, Target> targets(List<Lane> lanes);
 
         /** Whether a realm still exists. */
         boolean realmExists(String realmId);
+
+        /** Whether a realm's destination still exists. */
+        boolean destinationExists(Lane lane);
+
+        /** A destination's name for the metrics, or its id if it is gone. */
+        String destinationName(Lane lane);
 
         /** A realm's name for the metrics, or its id if it is gone. */
         String realmName(String realmId);
     }
 
-    /** Sends one realm's messages through its transport; never throws for a target failure. */
+    /**
+     * Sends one destination's messages through its transport; never throws for a target failure.
+     */
     interface Target {
         String realmName();
+
+        String destinationName();
 
         List<DeliveryResult> send(List<OutboxMessage> messages, Instant deadline);
     }
@@ -144,40 +158,44 @@ class Dispatcher {
             return 0;
         }
         long lastStart = leaseUntil - 2 * options.sendTimeoutMs();
-        Map<String, List<OutboxMessage>> byRealm = batch.byRealm();
+        Map<String, List<Claimed>> byDestination = batch.byDestination();
         Map<String, Future<List<DeliveryResult>>> started = new LinkedHashMap<>();
         List<String> notStarted = new ArrayList<>();
-        byRealm.forEach(
-                (realmId, messages) -> {
+        byDestination.forEach(
+                (destinationId, rows) -> {
                     if (clock.getAsLong() >= lastStart) {
-                        messages.forEach(m -> notStarted.add(m.id()));
+                        rows.forEach(c -> notStarted.add(c.rowId()));
                         return;
                     }
-                    Target target = batch.targets().get(realmId);
+                    Target target = batch.targets().get(destinationId);
+                    List<OutboxMessage> messages = rows.stream().map(Claimed::message).toList();
                     started.put(
-                            realmId,
+                            destinationId,
                             senders.submit(() -> target.send(messages, deadline(leaseUntil))));
                 });
+        // Results are keyed by row id: an event has one row per destination, and the transports
+        // answer by event id, which is unique within one destination's batch.
         Map<String, DeliveryResult> results = new HashMap<>();
         List<String> unknown = new ArrayList<>();
         started.forEach(
-                (realmId, future) -> {
-                    List<OutboxMessage> messages = byRealm.get(realmId);
+                (destinationId, future) -> {
+                    List<Claimed> rows = byDestination.get(destinationId);
                     List<DeliveryResult> answers =
-                            await(future, leaseUntil - clock.getAsLong(), realmId);
+                            await(future, leaseUntil - clock.getAsLong(), destinationId);
                     if (answers == null) {
-                        messages.forEach(m -> unknown.add(m.id()));
+                        rows.forEach(c -> unknown.add(c.rowId()));
                         return;
                     }
-                    Map<String, DeliveryResult> byId = new HashMap<>();
-                    answers.forEach(r -> byId.put(r.messageId(), r));
-                    for (OutboxMessage m : messages) {
+                    Map<String, DeliveryResult> byEvent = new HashMap<>();
+                    answers.forEach(r -> byEvent.put(r.messageId(), r));
+                    for (Claimed c : rows) {
+                        String eventId = c.message().id();
                         results.put(
-                                m.id(),
-                                byId.getOrDefault(
-                                        m.id(),
+                                c.rowId(),
+                                byEvent.getOrDefault(
+                                        eventId,
                                         new DeliveryResult.Retry(
-                                                m.id(), "no result from the transport")));
+                                                eventId, "no result from the transport")));
                     }
                 });
         if (!unknown.isEmpty()) {
@@ -197,8 +215,9 @@ class Dispatcher {
     }
 
     private Batch claim(Work work, long now) {
-        List<String> due = store.dueRealms(work.em(), now);
-        List<String> closed = due.stream().filter(r -> circuits.allows(r, now)).toList();
+        List<Lane> due = store.dueLanes(work.em(), now);
+        List<Lane> closed =
+                due.stream().filter(l -> circuits.allows(l.destinationId(), now)).toList();
         Map<String, Target> targets = closed.isEmpty() ? Map.of() : work.targets(closed);
         List<Claimed> rows =
                 store.claim(
@@ -212,7 +231,7 @@ class Dispatcher {
     }
 
     private List<DeliveryResult> await(
-            Future<List<DeliveryResult>> future, long waitMs, String realmId) {
+            Future<List<DeliveryResult>> future, long waitMs, String destinationId) {
         try {
             return future.get(Math.max(waitMs, 0), TimeUnit.MILLISECONDS);
         } catch (TimeoutException e) {
@@ -223,40 +242,48 @@ class Dispatcher {
             future.cancel(true);
             return null;
         } catch (ExecutionException | CancellationException e) {
-            LOG.errorf("The transport of realm %s failed: %s", realmId, e);
+            LOG.errorf("The transport of destination %s failed: %s", destinationId, e);
             return null;
         }
     }
 
     private void record(Batch batch, List<Settled> settled, long now) {
         for (Settled s : settled) {
-            String realm = batch.targets().get(s.realmId()).realmName();
+            Target target = batch.targets().get(s.destinationId());
+            String realm = target.realmName();
+            String destination = target.destinationName();
             switch (s.outcome()) {
                 case DELIVERED -> {
-                    circuits.answered(s.realmId());
-                    metrics.count(DispatchMetrics.DELIVERED, realm, 1);
+                    circuits.answered(s.destinationId());
+                    metrics.count(DispatchMetrics.DELIVERED, realm, destination, 1);
                 }
                 case RETRIED -> {
-                    metrics.count(DispatchMetrics.RETRIED, realm, 1);
-                    if (circuits.retried(s.realmId(), now)) {
+                    metrics.count(DispatchMetrics.RETRIED, realm, destination, 1);
+                    if (circuits.retried(s.destinationId(), now)) {
                         LOG.warnf(
-                                "Event delivery for realm %s paused for %d s after %d retries in a"
-                                        + " row",
-                                realm, CircuitBreaker.OPEN_MS / 1000, CircuitBreaker.THRESHOLD);
+                                "Event delivery to %s of realm %s paused for %d s after %d retries"
+                                        + " in a row",
+                                destination,
+                                realm,
+                                CircuitBreaker.OPEN_MS / 1000,
+                                CircuitBreaker.THRESHOLD);
                     }
                 }
                 case DEAD -> {
-                    circuits.answered(s.realmId());
-                    metrics.count(DispatchMetrics.DEAD, realm, 1);
-                    LOG.errorf("Event %s of realm %s is dead: %s", s.id(), realm, s.reason());
+                    circuits.answered(s.destinationId());
+                    metrics.count(DispatchMetrics.DEAD, realm, destination, 1);
+                    LOG.errorf(
+                            "Event %s to %s of realm %s is dead: %s",
+                            s.eventId(), destination, realm, s.reason());
                 }
             }
         }
     }
 
     /**
-     * Retention and the bound (TDD-004 §4.3): dead rows past retention, rows of deleted realms, and
-     * a realm's oldest pending rows beyond the bound; then the depth gauge.
+     * Retention and the bound (TDD-004 §4.3, TDD-009 §4.2): dead rows past retention, rows of
+     * deleted realms and destinations, waiting rows without a destination, and a destination's
+     * oldest pending rows beyond the bound; then the depth gauge.
      */
     void housekeep() {
         long now = clock.getAsLong();
@@ -269,44 +296,60 @@ class Dispatcher {
                                 "Deleted %d dead events older than %d days",
                                 expired, options.retentionDays());
                     }
+                    int orphans = store.killWithoutDestination(work.em());
+                    if (orphans > 0) {
+                        LOG.errorf(
+                                "%d waiting events had no destination (their realm had no settings"
+                                        + " at the upgrade to 0.3) and are dead",
+                                orphans);
+                    }
                     for (String realmId : store.realms(work.em())) {
                         if (!work.realmExists(realmId)) {
                             int gone = store.deleteRealm(work.em(), realmId);
                             LOG.infof("Deleted %d events of deleted realm %s", gone, realmId);
                         }
                     }
-                    Map<String, Long> depth = new HashMap<>(store.depth(work.em()));
-                    Map<String, Long> byName = new HashMap<>();
-                    for (Map.Entry<String, Long> entry : depth.entrySet()) {
-                        String realm = work.realmName(entry.getKey());
+                    for (Lane lane : store.lanes(work.em())) {
+                        if (work.realmExists(lane.realmId()) && !work.destinationExists(lane)) {
+                            int gone = store.deleteDestination(work.em(), lane.destinationId());
+                            LOG.infof(
+                                    "Deleted %d events of removed destination %s of realm %s",
+                                    gone, lane.destinationId(), work.realmName(lane.realmId()));
+                        }
+                    }
+                    Map<List<String>, Long> byName = new HashMap<>();
+                    for (Map.Entry<Lane, Long> entry : store.depth(work.em()).entrySet()) {
+                        Lane lane = entry.getKey();
+                        String realm = work.realmName(lane.realmId());
+                        String destination = work.destinationName(lane);
                         int dropped =
                                 store.bound(
                                         work.em(),
-                                        entry.getKey(),
+                                        lane.destinationId(),
                                         entry.getValue(),
                                         options.maxRowsPerRealm());
                         if (dropped > 0) {
-                            metrics.count(DispatchMetrics.DROPPED, realm, dropped);
+                            metrics.count(DispatchMetrics.DROPPED, realm, destination, dropped);
                             LOG.errorf(
-                                    "Realm %s had more than %d pending events; dropped the %d"
-                                        + " oldest. Run the reconcile to repair what they carried",
-                                    realm, options.maxRowsPerRealm(), dropped);
+                                    "Destination %s of realm %s had more than %d pending events;"
+                                            + " dropped the %d oldest. Run the reconcile to repair"
+                                            + " what they carried",
+                                    destination, realm, options.maxRowsPerRealm(), dropped);
                         }
-                        byName.merge(realm, entry.getValue() - dropped, Long::sum);
+                        byName.merge(
+                                List.of(realm, destination), entry.getValue() - dropped, Long::sum);
                     }
                     metrics.depths(byName);
                     return null;
                 });
     }
 
-    /** A claimed batch, grouped by realm in claim order. */
+    /** A claimed batch, grouped by destination in claim order. */
     record Batch(List<Claimed> rows, Map<String, Target> targets) {
-        Map<String, List<OutboxMessage>> byRealm() {
-            Map<String, List<OutboxMessage>> groups = new LinkedHashMap<>();
+        Map<String, List<Claimed>> byDestination() {
+            Map<String, List<Claimed>> groups = new LinkedHashMap<>();
             rows.forEach(
-                    c ->
-                            groups.computeIfAbsent(c.realmId(), r -> new ArrayList<>())
-                                    .add(c.message()));
+                    c -> groups.computeIfAbsent(c.destinationId(), d -> new ArrayList<>()).add(c));
             return groups;
         }
     }

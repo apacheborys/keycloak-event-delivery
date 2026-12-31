@@ -1,6 +1,7 @@
 package io.github.apacheborys.keycloak.events.recording;
 
 import jakarta.persistence.EntityManager;
+import java.util.List;
 import java.util.function.BooleanSupplier;
 import java.util.function.Consumer;
 import org.jboss.logging.Logger;
@@ -40,20 +41,24 @@ class OutboxWriter {
     }
 
     /**
-     * Writes the row once the request's transaction has committed; nothing if it rolls back.
-     * Without an active transaction the row is written at once, still in its own transaction.
+     * Writes an event's rows, one per destination, once the request's transaction has committed;
+     * nothing if it rolls back. Without an active transaction the rows are written at once, still
+     * in a transaction of their own.
      */
-    void recordAfterCommit(KeycloakSession session, OutboxRow row, String realmName) {
+    void recordAfterCommit(KeycloakSession session, List<OutboxRow> rows, String realmName) {
+        if (rows.isEmpty()) {
+            return;
+        }
         KeycloakTransactionManager transaction = session.getTransactionManager();
         if (!transaction.isActive()) {
-            write(row, realmName);
+            write(rows, realmName);
             return;
         }
         transaction.enlistAfterCompletion(
                 new AbstractKeycloakTransaction() {
                     @Override
                     protected void commitImpl() {
-                        write(row, realmName);
+                        write(rows, realmName);
                     }
 
                     @Override
@@ -63,20 +68,25 @@ class OutboxWriter {
                 });
     }
 
-    void write(OutboxRow row, String realmName) {
+    /** All of an event's rows in one transaction: either every destination gets it, or none. */
+    void write(List<OutboxRow> rows, String realmName) {
         try {
             newTransaction.run(
                     session -> {
                         EntityManager em =
                                 session.getProvider(JpaConnectionProvider.class).getEntityManager();
-                        OutboxInsert.insert(em, row, timeoutMs, postgres.getAsBoolean());
+                        OutboxInsert.insert(em, rows, timeoutMs, postgres.getAsBoolean());
                     });
             metrics.recorded(realmName);
         } catch (RuntimeException e) {
             metrics.recordFailed(realmName);
             LOG.errorf(
-                    "Event %s (%s) in realm %s was not recorded: %s",
-                    row.id(), row.type(), realmName, rootCause(e));
+                    "Event %s (%s) in realm %s was not recorded for its %d destinations: %s",
+                    rows.get(0).eventId(),
+                    rows.get(0).type(),
+                    realmName,
+                    rows.size(),
+                    rootCause(e));
         }
     }
 

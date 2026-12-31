@@ -35,7 +35,7 @@ class TransportTargetTest {
     private final List<OutboxMessage> messages =
             List.of(new OutboxMessage("m1", "r", null, "user.created", "{}", 0));
     private final TransportTarget target =
-            new TransportTarget("demo", factory, settings, policy, () -> session);
+            new TransportTarget("demo", "symfony", factory, settings, policy, () -> session);
 
     @Test
     void sendsThroughAFreshTransportAndClosesIt() {
@@ -46,6 +46,7 @@ class TransportTargetTest {
         verify(transport).close();
         verify(session).close();
         assertEquals("demo", target.realmName());
+        assertEquals("symfony", target.destinationName());
     }
 
     @Test

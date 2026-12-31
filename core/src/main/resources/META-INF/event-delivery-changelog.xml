@@ -40,4 +40,32 @@
       <column name="CREATED_AT"/>
     </createIndex>
   </changeSet>
+  <!-- 0.3 (ADR 0018, TDD-009 §4.2): one row per destination. ID becomes the row's own id; EVENT_ID is the event
+       id the transports send; DESTINATION_ID is the destination's component. Waiting rows of 0.2 belong to the
+       realm's tab, read as the destination "default"; a row whose realm has no tab keeps it empty and is marked
+       dead by the dispatcher. -->
+  <changeSet author="keycloak-event-delivery" id="evd-outbox-4">
+    <addColumn tableName="EVD_OUTBOX">
+      <column name="DESTINATION_ID" type="VARCHAR(36)"/>
+      <column name="EVENT_ID" type="VARCHAR(36)"/>
+    </addColumn>
+    <update tableName="EVD_OUTBOX">
+      <column name="EVENT_ID" valueComputed="ID"/>
+    </update>
+    <update tableName="EVD_OUTBOX">
+      <column name="DESTINATION_ID" valueComputed="(SELECT MIN(C.ID) FROM COMPONENT C WHERE C.PARENT_ID = EVD_OUTBOX.REALM_ID AND C.PROVIDER_TYPE = 'org.keycloak.services.ui.extend.UiTabProvider' AND C.PROVIDER_ID = 'Event delivery')"/>
+    </update>
+    <addNotNullConstraint tableName="EVD_OUTBOX" columnName="EVENT_ID" columnDataType="VARCHAR(36)"/>
+    <dropIndex tableName="EVD_OUTBOX" indexName="IDX_EVD_OUTBOX_USER"/>
+    <createIndex tableName="EVD_OUTBOX" indexName="IDX_EVD_OUTBOX_DEST_USER">
+      <column name="DESTINATION_ID"/>
+      <column name="USER_ID"/>
+      <column name="CREATED_AT"/>
+    </createIndex>
+    <createIndex tableName="EVD_OUTBOX" indexName="IDX_EVD_OUTBOX_DEST_CREATED">
+      <column name="DESTINATION_ID"/>
+      <column name="STATUS"/>
+      <column name="CREATED_AT"/>
+    </createIndex>
+  </changeSet>
 </databaseChangeLog>

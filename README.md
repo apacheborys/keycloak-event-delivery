@@ -40,34 +40,44 @@ Supported: Keycloak 26.0.5 to 26.8.4.
 
 ## Realm settings
 
-Each realm has one settings component. Delivery is off until it is enabled there.
+A realm sends its events to one or more **destinations**. Each destination gets every event on its own: its own
+outbox rows, retries, order per user, dead events and circuit breaker, so one destination that is down never
+delays another. Delivery is off until a destination is enabled.
 
 | Field | Meaning |
 |---|---|
-| `enabled` | Record this realm's events |
+| `name` | The destination's name, unique in the realm; shown in the list, the metrics and the log |
+| `enabled` | Send this realm's events to this destination |
 | `transport` | One of the installed transports; required when enabled |
-| `events` | The envelope types to record; empty means all of them |
+| `events` | The envelope types to send; empty means all of them |
 | `<transport>.*` | The chosen transport's own fields, for example `http.url` |
 
-**In the console.** Realm settings → *Event delivery*. The tab appears only when the console's experimental
-`declarative-ui` feature is on (`--features=declarative-ui`).
+**In the console.** *Event destinations*, under Configure: a list of destinations, with Create and a menu per row. The page appears
+only when the console's experimental `declarative-ui` feature is on (`--features=declarative-ui`).
 
-**Over the Admin REST API** (also realm import, or Terraform), with any Keycloak setup:
+**Over the Admin REST API** (also realm import, or Terraform), with any Keycloak setup, one component per
+destination:
 
 ```sh
 curl -X POST "$KC/admin/realms/demo/components" -H "Authorization: Bearer $TOKEN" \
   -H 'Content-Type: application/json' -d '{
-    "name": "Event delivery",
-    "providerId": "Event delivery",
-    "providerType": "org.keycloak.services.ui.extend.UiTabProvider",
+    "name": "billing",
+    "providerId": "Event destinations",
+    "providerType": "org.keycloak.services.ui.extend.UiPageProvider",
     "parentId": "<realm id>",
-    "config": { "enabled": ["true"], "transport": ["http"], "events": ["user.created", "user.deleted"] }
+    "config": { "name": ["billing"], "enabled": ["true"], "transport": ["http"],
+                "http.url": ["https://billing.example.com/keycloak/events"], "http.secret": ["${vault.billing-events}"] }
   }'
 ```
 
-To change the settings, `PUT` the same component by its id; a second component in the same realm is refused.
-Saving validates the transport's fields and the operator's limits, and an invalid value is refused with its
-reason.
+To change a destination, `PUT` its component by id; `DELETE` removes it and its waiting events. Saving validates
+the name, the transport's fields and the operator's limits, and an invalid value is refused with its reason.
+
+**The tab of 0.2.** A realm set up with 0.2 has one component of the tab *Event delivery* (Realm settings). 0.3
+reads it as one more destination, named `default`, and never writes to it: the realm keeps delivering after the
+upgrade, without being set up again. The tab is still there to edit it. To move it to the page, create a
+destination with the same settings, then delete the tab's component: while both exist, each event is sent twice to
+that target (receivers drop the repeat by the envelope `id`). The tab will be removed in a later version.
 
 **Event listener.** On Keycloak 26.8 and later the listener runs for every realm, and returns at once where
 delivery is off. On older versions Keycloak calls only the listeners a realm names, so enabling delivery adds
@@ -103,7 +113,7 @@ A background dispatcher on every node sends the recorded events through the real
   (`lease-ms`), skipping rows another node holds (`SKIP LOCKED`). Nodes share the work; a row has one owner at a
   time.
 - **Order per user.** A user's event is not claimed while an earlier event of the same user is still pending
-  outside the claim: waiting for a retry, or being sent by another node. Each user's events therefore leave in
+  outside the claim, for the same destination: waiting for a retry, or being sent by another node. Each user's events therefore leave in
   the order they were recorded, from any node.
   - The cost: an event that keeps failing holds that user's later events until it is delivered or goes dead
     (`max-attempts`). A dead event no longer holds them, so the user's next events follow; the reconcile repairs
@@ -113,25 +123,27 @@ A background dispatcher on every node sends the recorded events through the real
     millisecond, or on nodes whose clocks disagree by more than the gap between them, have no defined order.
   - Events without a user are not ordered.
   - Whether order survives the target is the target's business: see each transport.
-- **Send.** Outside any transaction, on `threads` sender threads, one call per realm. No send starts later than
+- **Send.** Outside any transaction, on `threads` sender threads, one call per destination. No send starts later than
   two `send-timeout-ms` before the lease ends; such rows are released and claimed again. Each send gets a
   deadline of `send-timeout-ms` (and at least one `send-timeout-ms` before the lease ends): events the transport
   has not sent by then are retried.
 - **Settle.** Delivered rows are deleted. A retry is due again after a full-jitter backoff (at most 15 minutes,
   or the target's own hint). After `max-attempts` attempts, or a permanent refusal, the row is `DEAD` and an
   ERROR is logged.
-- **Circuit breaker.** After 5 retries in a row, a realm is paused for 60 s on that node; the next batch probes.
+- **Circuit breaker.** After 5 retries in a row, a destination is paused for 60 s on that node; the next batch
+  probes. The realm's other destinations go on.
 - **A node that dies** mid-send leaves its lease, and another node sends the rows once it expires. Delivery is at
   least once: receivers deduplicate by the envelope `id`.
-- **Housekeeping**, every minute: dead rows older than `retention-days` are deleted, rows of deleted realms too,
-  and a realm with more than `max-rows-per-realm` pending rows loses its oldest ones (logged at ERROR and
-  counted). The reconcile repairs what they carried.
-- A realm with delivery off is not sent; its rows wait, or age out.
+- **Housekeeping**, every minute: dead rows older than `retention-days` are deleted, rows of deleted realms and
+  destinations too, and a destination with more than `max-rows-per-realm` pending rows loses its oldest ones
+  (logged at ERROR and counted). The reconcile repairs what they carried.
+- A destination that is disabled is not sent; its rows wait, or age out.
 - Settings that no longer pass the transport's checks (for example after the operator narrows a policy) are
   retried like a failing target, and go dead after `max-attempts`.
 - The claim relies on Hibernate's `SKIP LOCKED` for each database. It is tested on PostgreSQL.
 
-Metrics, on Keycloak's management port when `metrics-enabled` is on, tagged by realm:
+Metrics, on Keycloak's management port when `metrics-enabled` is on, tagged by realm (the delivery metrics also
+by destination name):
 `event_delivery_recorded_total`, `event_delivery_record_failures_total`, `event_delivery_delivered_total`,
 `event_delivery_retried_total`, `event_delivery_dead_total`, `event_delivery_dropped_total`, and the gauge
 `event_delivery_outbox_depth` (pending rows, refreshed every minute; each node reports the same value).
@@ -312,10 +324,10 @@ character by character (no `%`), so it stays one path of the Google endpoint.
 | `batch-size` | `50` | The most rows one batch claims |
 | `threads` | `4` | Sender threads per node |
 | `lease-ms` | `60000` | How long a claim lasts; more than twice `send-timeout-ms` |
-| `send-timeout-ms` | `10000` | The deadline of one realm's send; what is not sent by then is retried |
+| `send-timeout-ms` | `10000` | The deadline of one destination's send; what is not sent by then is retried |
 | `max-attempts` | `20` | Attempts before an event is dead (about 3 days with the backoff) |
 | `retention-days` | `7` | Days dead events are kept |
-| `max-rows-per-realm` | `100000` | The bound on a realm's pending events |
+| `max-rows-per-realm` | `100000` | The bound on a destination's pending events (the name is kept from 0.2) |
 
 All are options of the `events-listener` SPI, provider `event-delivery`. Set them with environment variables
 such as `KC_SPI_EVENTS_LISTENER_EVENT_DELIVERY_OUTBOX_TIMEOUT_MS` or `…_BATCH_SIZE`, which work on 26.0 and
@@ -323,12 +335,12 @@ such as `KC_SPI_EVENTS_LISTENER_EVENT_DELIVERY_OUTBOX_TIMEOUT_MS` or `…_BATCH_
 
 ## Uninstall
 
-1. Disable delivery in each realm, or delete its *Event delivery* component.
+1. Disable or delete each realm's destinations, and its *Event delivery* tab component if it has one.
 2. On Keycloak before 26.8, remove `event-delivery` from each realm's event listeners.
 3. Remove the jars from `providers/` and run `kc.sh build`.
 4. The `EVD_OUTBOX` table and its Liquibase entries stay. Drop them by hand once nothing is left to deliver:
    `DROP TABLE EVD_OUTBOX;` and
-   `DELETE FROM DATABASECHANGELOG WHERE ID = 'evd-outbox-1';`.
+   `DELETE FROM DATABASECHANGELOG WHERE ID LIKE 'evd-outbox-%';`.
 
 ## Build
 

@@ -5,7 +5,7 @@
   <parent>
     <groupId>io.github.apacheborys</groupId>
     <artifactId>keycloak-event-delivery-parent</artifactId>
-    <version>0.2.0</version>
+    <version>0.3.0</version>
   </parent>
 
   <!-- TDD-004 §4.1: listener, outbox, dispatcher, transport SPI, the http transport and the realm settings tab.

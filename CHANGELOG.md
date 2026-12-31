@@ -5,6 +5,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-31
+
 ### Added
 
 - Several destinations per realm (keycloak-cluster ADR 0018, TDD-009). A new provider, *Event destinations*: a page

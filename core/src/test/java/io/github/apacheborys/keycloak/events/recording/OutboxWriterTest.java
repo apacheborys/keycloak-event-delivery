@@ -29,7 +29,10 @@ class OutboxWriterTest {
     private final List<Consumer<KeycloakSession>> jobs = new ArrayList<>();
     private final OutboxWriter writer =
             new OutboxWriter(jobs::add, 200, () -> true, new RecordingMetrics(registry));
-    private final OutboxRow row = new OutboxRow("id", "realm-id", "user", "user.created", "{}", 1L);
+    private final List<OutboxRow> row =
+            List.of(
+                    new OutboxRow(
+                            "id", "event", "dest", "realm-id", "user", "user.created", "{}", 1L));
 
     private KeycloakSession session(boolean active) {
         KeycloakSession session = mock(KeycloakSession.class);
@@ -111,6 +114,12 @@ class OutboxWriterTest {
     }
 
     @Test
+    void writesNothingForAnEventWithoutRows() {
+        writer.recordAfterCommit(session(true), List.of(), "demo");
+        assertTrue(jobs.isEmpty());
+    }
+
+    @Test
     void reportsTheInnermostCause() {
         assertEquals(
                 "java.lang.IllegalStateException: inner",
@@ -124,7 +133,7 @@ class OutboxWriterTest {
     @Test
     void neverPrintsAPayload() {
         assertTrue(
-                !new OutboxRow("i", "r", null, "t", "{\"secret\":1}", 0)
+                !new OutboxRow("i", "e", "d", "r", null, "t", "{\"secret\":1}", 0)
                         .toString()
                         .contains("secret"));
     }

@@ -1,7 +1,6 @@
 package io.github.apacheborys.keycloak.events.dispatch;
 
-import io.github.apacheborys.keycloak.events.settings.DeliverySettings;
-import io.github.apacheborys.keycloak.events.settings.EventDeliveryTab;
+import io.github.apacheborys.keycloak.events.settings.Destination;
 import io.github.apacheborys.keycloak.events.settings.Transports;
 import io.github.apacheborys.keycloak.events.transport.DeliveryTransportFactory;
 import io.github.apacheborys.keycloak.events.transport.RealmDeliverySettings;
@@ -140,22 +139,24 @@ public final class EventDispatch {
         }
 
         @Override
-        public Map<String, Dispatcher.Target> targets(List<String> realmIds) {
+        public Map<String, Dispatcher.Target> targets(List<OutboxStore.Lane> lanes) {
             Map<String, Dispatcher.Target> targets = new LinkedHashMap<>();
-            for (String realmId : realmIds) {
-                RealmModel realm = session.realms().getRealm(realmId);
-                Optional<RealmDeliverySettings> settings =
+            for (OutboxStore.Lane lane : lanes) {
+                RealmModel realm = session.realms().getRealm(lane.realmId());
+                Optional<Destination> destination =
                         Optional.ofNullable(realm)
-                                .flatMap(EventDeliveryTab::settingsOf)
-                                .filter(DeliverySettings::enabled)
-                                .flatMap(s -> s.forTransport(realmId));
+                                .flatMap(r -> Destination.byId(r, lane.destinationId()))
+                                .filter(d -> d.settings().enabled());
+                Optional<RealmDeliverySettings> settings =
+                        destination.flatMap(d -> d.settings().forTransport(lane.realmId()));
                 Optional<DeliveryTransportFactory> factory =
                         settings.flatMap(s -> owner.transports().factory(s.transport()));
                 if (factory.isPresent()) {
                     targets.put(
-                            realmId,
+                            lane.destinationId(),
                             new TransportTarget(
                                     realm.getName(),
+                                    destination.get().name(),
                                     factory.get(),
                                     settings.get(),
                                     owner.transports().policy(settings.get().transport()),
@@ -163,6 +164,21 @@ public final class EventDispatch {
                 }
             }
             return targets;
+        }
+
+        @Override
+        public boolean destinationExists(OutboxStore.Lane lane) {
+            RealmModel realm = session.realms().getRealm(lane.realmId());
+            return realm != null && Destination.byId(realm, lane.destinationId()).isPresent();
+        }
+
+        @Override
+        public String destinationName(OutboxStore.Lane lane) {
+            RealmModel realm = session.realms().getRealm(lane.realmId());
+            return Optional.ofNullable(realm)
+                    .flatMap(r -> Destination.byId(r, lane.destinationId()))
+                    .map(Destination::name)
+                    .orElse(lane.destinationId());
         }
 
         @Override

@@ -42,6 +42,8 @@ public class EventDeliveryTab implements UiTabProvider, UiTabProviderFactory<Com
             Arrays.stream(EventListenerProviderFactory.class.getMethods())
                     .anyMatch(m -> "isGlobal".equals(m.getName()));
 
+    static final boolean GLOBAL = GLOBAL_LISTENERS;
+
     private final boolean globalListeners;
     private volatile Transports transports =
             new Transports(List.of(), f -> new OperatorPolicy(Map.of()));
@@ -55,12 +57,14 @@ public class EventDeliveryTab implements UiTabProvider, UiTabProviderFactory<Com
         this.globalListeners = globalListeners;
     }
 
-    /** The settings of a realm, if it has the component. */
-    public static Optional<DeliverySettings> settingsOf(RealmModel realm) {
+    /**
+     * The realm's tab component, if it has one: since 0.3 it is read as the destination {@code
+     * default}.
+     */
+    public static Optional<ComponentModel> componentOf(RealmModel realm) {
         return realm.getComponentsStream(realm.getId(), UiTabProvider.class.getName())
                 .filter(c -> ID.equals(c.getProviderId()))
-                .findFirst()
-                .map(c -> DeliverySettings.parse(c.getConfig()));
+                .findFirst();
     }
 
     @Override
@@ -103,7 +107,13 @@ public class EventDeliveryTab implements UiTabProvider, UiTabProviderFactory<Com
             throw new ComponentValidationException(
                     "This realm already has event delivery settings; update them instead.");
         }
-        DeliverySettings settings = DeliverySettings.parse(model.getConfig());
+        validateTransport(transports, realm, DeliverySettings.parse(model.getConfig()));
+    }
+
+    /** Checks enabled settings against the installed transport and its operator policy. */
+    static void validateTransport(
+            Transports transports, RealmModel realm, DeliverySettings settings)
+            throws ComponentValidationException {
         if (!settings.enabled()) {
             return;
         }
@@ -128,7 +138,7 @@ public class EventDeliveryTab implements UiTabProvider, UiTabProviderFactory<Com
 
     @Override
     public void onCreate(KeycloakSession session, RealmModel realm, ComponentModel model) {
-        ensureListener(realm, DeliverySettings.parse(model.getConfig()));
+        ensureListener(globalListeners, realm, DeliverySettings.parse(model.getConfig()));
     }
 
     @Override
@@ -137,14 +147,15 @@ public class EventDeliveryTab implements UiTabProvider, UiTabProviderFactory<Com
             RealmModel realm,
             ComponentModel oldModel,
             ComponentModel newModel) {
-        ensureListener(realm, DeliverySettings.parse(newModel.getConfig()));
+        ensureListener(globalListeners, realm, DeliverySettings.parse(newModel.getConfig()));
     }
 
     /**
      * Keycloak 26.8 calls global listeners for every realm. Older versions call only the listeners
      * a realm names, so enabling delivery there adds ours to the realm's list.
      */
-    void ensureListener(RealmModel realm, DeliverySettings settings) {
+    static void ensureListener(
+            boolean globalListeners, RealmModel realm, DeliverySettings settings) {
         if (globalListeners || !settings.enabled()) {
             return;
         }

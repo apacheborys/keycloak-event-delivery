@@ -5,6 +5,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 
 import io.micrometer.core.instrument.Metrics;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
+import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
 
@@ -14,16 +15,28 @@ class DispatchMetricsTest {
     void countsAndKeepsDepthsAlive() {
         SimpleMeterRegistry registry = new SimpleMeterRegistry();
         DispatchMetrics metrics = new DispatchMetrics(registry);
-        metrics.count(DispatchMetrics.DELIVERED, "demo", 3);
-        metrics.count(DispatchMetrics.DEAD, "demo", 0);
+        metrics.count(DispatchMetrics.DELIVERED, "demo", "symfony", 3);
+        metrics.count(DispatchMetrics.DEAD, "demo", "symfony", 0);
         assertEquals(
-                3, registry.get(DispatchMetrics.DELIVERED).tag("realm", "demo").counter().count());
+                3,
+                registry.get(DispatchMetrics.DELIVERED)
+                        .tag("realm", "demo")
+                        .tag("destination", "symfony")
+                        .counter()
+                        .count());
         assertNull(registry.find(DispatchMetrics.DEAD).counter());
-        metrics.depths(Map.of("demo", 7L));
+        metrics.depths(Map.of(List.of("demo", "symfony"), 7L, List.of("demo", "laravel"), 2L));
         System.gc();
-        assertEquals(7, registry.get(DispatchMetrics.DEPTH).tag("realm", "demo").gauge().value());
+        assertEquals(
+                7,
+                registry.get(DispatchMetrics.DEPTH).tag("destination", "symfony").gauge().value());
+        assertEquals(
+                2,
+                registry.get(DispatchMetrics.DEPTH).tag("destination", "laravel").gauge().value());
         metrics.depths(Map.of());
-        assertEquals(0, registry.get(DispatchMetrics.DEPTH).tag("realm", "demo").gauge().value());
+        assertEquals(
+                0,
+                registry.get(DispatchMetrics.DEPTH).tag("destination", "symfony").gauge().value());
     }
 
     @Test
@@ -31,7 +44,7 @@ class DispatchMetricsTest {
         SimpleMeterRegistry registry = new SimpleMeterRegistry();
         Metrics.addRegistry(registry);
         try {
-            new DispatchMetrics().count(DispatchMetrics.RETRIED, "r", 1);
+            new DispatchMetrics().count(DispatchMetrics.RETRIED, "r", "d", 1);
             assertEquals(1, registry.get(DispatchMetrics.RETRIED).counter().count());
         } finally {
             Metrics.removeRegistry(registry);

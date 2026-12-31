@@ -27,8 +27,14 @@ class OutboxStore {
             " o.status = 'PENDING' and o.nextAttemptAt <= :now"
                     + " and (o.leaseUntil is null or o.leaseUntil < :now)";
 
-    /** A claimed row: the message for the transport, and its realm. */
-    record Claimed(String realmId, OutboxMessage message) {}
+    /** A destination of a realm that has rows (TDD-009 §4.2): the unit of delivery. */
+    record Lane(String realmId, String destinationId) {}
+
+    /**
+     * A claimed row: its own id, its destination, and the message for the transport, whose id is
+     * the event id.
+     */
+    record Claimed(String rowId, String destinationId, OutboxMessage message) {}
 
     /** What settling did to a row. */
     enum Outcome {
@@ -38,7 +44,7 @@ class OutboxStore {
     }
 
     /** What settling did, for the metrics and the log. */
-    record Settled(String realmId, String id, Outcome outcome, String reason) {}
+    record Settled(String destinationId, String eventId, Outcome outcome, String reason) {}
 
     private final int maxAttempts;
     private final DoubleSupplier random;
@@ -48,40 +54,48 @@ class OutboxStore {
         this.random = random;
     }
 
-    /** The realms that have due rows. */
-    List<String> dueRealms(EntityManager em, long now) {
-        return em.createQuery(
-                        "select distinct o.realmId from OutboxEntity o where" + DUE, String.class)
+    /** The destinations that have due rows. */
+    List<Lane> dueLanes(EntityManager em, long now) {
+        return em
+                .createQuery(
+                        "select distinct o.realmId, o.destinationId from OutboxEntity o where"
+                                + DUE
+                                + " and o.destinationId is not null",
+                        Object[].class)
                 .setParameter("now", now)
-                .getResultList();
+                .getResultList()
+                .stream()
+                .map(r -> new Lane((String) r[0], (String) r[1]))
+                .toList();
     }
 
     /**
-     * A user's row waits while an earlier row of the same user is pending and not due: in backoff,
-     * or leased to a node that is sending it (TDD-004 §4.3, per-user order). A dead row no longer
-     * holds the user's later rows. Rows without a user are never held.
+     * A user's row waits while an earlier row of the same user for the same destination is pending
+     * and not due: in backoff, or leased to a node that is sending it (TDD-004 §4.3, per-user
+     * order; TDD-009 §4.2, per destination). A dead row no longer holds the user's later rows. Rows
+     * without a user are never held.
      */
     private static final String NOT_HELD =
-            " and not exists (select 1 from OutboxEntity e where e.realmId = o.realmId"
+            " and not exists (select 1 from OutboxEntity e where e.destinationId = o.destinationId"
                     + " and e.userId = o.userId and e.status = 'PENDING'"
                     + " and e.createdAt < o.createdAt"
                     + " and (e.nextAttemptAt > :now"
                     + " or (e.leaseUntil is not null and e.leaseUntil >= :now)))";
 
     /**
-     * Claims up to {@code limit} due rows of the given realms, oldest first, skipping rows another
-     * node has locked, and leases them to this node. A user's row is not claimed while an earlier
-     * row of that user waits outside the claim, so each user's events are sent in the order they
-     * were recorded.
+     * Claims up to {@code limit} due rows of the given destinations, oldest first, skipping rows
+     * another node has locked, and leases them to this node. A user's row is not claimed while an
+     * earlier row of that user waits outside the claim, so each user's events are sent in the order
+     * they were recorded.
      */
     List<Claimed> claim(
             EntityManager em,
-            Collection<String> realmIds,
+            Collection<String> destinationIds,
             long now,
             String node,
             long leaseMs,
             int limit) {
-        if (realmIds.isEmpty()) {
+        if (destinationIds.isEmpty()) {
             return List.of();
         }
         List<OutboxEntity> rows =
@@ -89,11 +103,11 @@ class OutboxStore {
                                 "select o from OutboxEntity o where"
                                         + DUE
                                         + NOT_HELD
-                                        + " and o.realmId in :realms"
+                                        + " and o.destinationId in :destinations"
                                         + " order by o.createdAt, o.id",
                                 OutboxEntity.class)
                         .setParameter("now", now)
-                        .setParameter("realms", realmIds)
+                        .setParameter("destinations", destinationIds)
                         .setMaxResults(limit)
                         .setLockMode(LockModeType.PESSIMISTIC_WRITE)
                         .setHint("jakarta.persistence.lock.timeout", SKIP_LOCKED)
@@ -105,9 +119,10 @@ class OutboxStore {
             row.leaseUntil = now + leaseMs;
             claimed.add(
                     new Claimed(
-                            row.realmId,
+                            row.id,
+                            row.destinationId,
                             new OutboxMessage(
-                                    row.id,
+                                    row.eventId,
                                     row.realmId,
                                     row.userId,
                                     row.type,
@@ -124,13 +139,13 @@ class OutboxStore {
      */
     static List<OutboxEntity> withoutOvertaking(EntityManager em, List<OutboxEntity> rows) {
         Set<String> users = new HashSet<>();
-        Set<String> realms = new HashSet<>();
+        Set<String> destinations = new HashSet<>();
         List<String> ids = new ArrayList<>(rows.size());
         for (OutboxEntity row : rows) {
             ids.add(row.id);
             if (row.userId != null) {
                 users.add(row.userId);
-                realms.add(row.realmId);
+                destinations.add(row.destinationId);
             }
         }
         if (users.isEmpty()) {
@@ -138,12 +153,12 @@ class OutboxStore {
         }
         Map<String, Long> earliestOutside = new HashMap<>();
         em.createQuery(
-                        "select o.realmId, o.userId, min(o.createdAt) from OutboxEntity o"
-                                + " where o.status = 'PENDING' and o.realmId in :realms"
+                        "select o.destinationId, o.userId, min(o.createdAt) from OutboxEntity o"
+                                + " where o.status = 'PENDING' and o.destinationId in :destinations"
                                 + " and o.userId in :users and o.id not in :ids"
-                                + " group by o.realmId, o.userId",
+                                + " group by o.destinationId, o.userId",
                         Object[].class)
-                .setParameter("realms", realms)
+                .setParameter("destinations", destinations)
                 .setParameter("users", users)
                 .setParameter("ids", ids)
                 .getResultList()
@@ -156,7 +171,7 @@ class OutboxStore {
             Long earlier =
                     row.userId == null
                             ? null
-                            : earliestOutside.get(row.realmId + "\0" + row.userId);
+                            : earliestOutside.get(row.destinationId + "\0" + row.userId);
             if (earlier == null || row.createdAt <= earlier) {
                 kept.add(row);
             }
@@ -165,8 +180,8 @@ class OutboxStore {
     }
 
     /**
-     * Applies the results to the rows this node still leases. A row whose lease expired and was
-     * claimed again belongs to its new owner and is left alone.
+     * Applies the results, keyed by row id, to the rows this node still leases. A row whose lease
+     * expired and was claimed again belongs to its new owner and is left alone.
      */
     List<Settled> settle(
             EntityManager em, String node, Map<String, DeliveryResult> results, long now) {
@@ -185,7 +200,7 @@ class OutboxStore {
     private Settled apply(EntityManager em, OutboxEntity row, DeliveryResult result, long now) {
         if (result instanceof DeliveryResult.Delivered) {
             em.remove(row);
-            return new Settled(row.realmId, row.id, Outcome.DELIVERED, null);
+            return new Settled(row.destinationId, row.eventId, Outcome.DELIVERED, null);
         }
         row.leaseOwner = null;
         row.leaseUntil = null;
@@ -195,16 +210,19 @@ class OutboxStore {
             if (row.attempts >= maxAttempts) {
                 row.status = OutboxEntity.DEAD;
                 return new Settled(
-                        row.realmId, row.id, Outcome.DEAD, "attempts exhausted: " + retry.reason());
+                        row.destinationId,
+                        row.eventId,
+                        Outcome.DEAD,
+                        "attempts exhausted: " + retry.reason());
             }
             row.nextAttemptAt = now + Backoff.delayMs(row.attempts, retry.retryAfter(), random);
-            return new Settled(row.realmId, row.id, Outcome.RETRIED, retry.reason());
+            return new Settled(row.destinationId, row.eventId, Outcome.RETRIED, retry.reason());
         }
         DeliveryResult.Dead dead = (DeliveryResult.Dead) result;
         row.attempts++;
         row.status = OutboxEntity.DEAD;
         row.lastError = truncate(dead.reason());
-        return new Settled(row.realmId, row.id, Outcome.DEAD, dead.reason());
+        return new Settled(row.destinationId, row.eventId, Outcome.DEAD, dead.reason());
     }
 
     /** Clears this node's lease on rows it did not send; no attempt is counted. */
@@ -236,16 +254,41 @@ class OutboxStore {
                 .executeUpdate();
     }
 
-    /** Pending rows per realm. */
-    Map<String, Long> depth(EntityManager em) {
+    /** Deletes every row of a destination; returns how many. */
+    int deleteDestination(EntityManager em, String destinationId) {
+        return em.createQuery("delete from OutboxEntity o where o.destinationId = :destination")
+                .setParameter("destination", destinationId)
+                .executeUpdate();
+    }
+
+    /**
+     * Marks dead the waiting rows that have no destination: rows of 0.2 whose realm had no tab at
+     * the upgrade (TDD-009 §4.2). Nothing could ever send them. Returns how many.
+     */
+    int killWithoutDestination(EntityManager em) {
+        return em.createQuery(
+                        "update OutboxEntity o set o.status = 'DEAD', o.lastError = :reason"
+                                + " where o.destinationId is null and o.status = 'PENDING'")
+                .setParameter("reason", NO_DESTINATION)
+                .executeUpdate();
+    }
+
+    static final String NO_DESTINATION = "no destination";
+
+    /** Pending rows per destination. */
+    Map<Lane, Long> depth(EntityManager em) {
         return em
                 .createQuery(
-                        "select o.realmId, count(o) from OutboxEntity o where o.status = 'PENDING'"
-                                + " group by o.realmId",
+                        "select o.realmId, o.destinationId, count(o) from OutboxEntity o"
+                                + " where o.status = 'PENDING' and o.destinationId is not null"
+                                + " group by o.realmId, o.destinationId",
                         Object[].class)
                 .getResultList()
                 .stream()
-                .collect(Collectors.toMap(r -> (String) r[0], r -> ((Number) r[1]).longValue()));
+                .collect(
+                        Collectors.toMap(
+                                r -> new Lane((String) r[0], (String) r[1]),
+                                r -> ((Number) r[2]).longValue()));
     }
 
     /** The realms that have rows of any status. */
@@ -254,17 +297,30 @@ class OutboxStore {
                 .getResultList();
     }
 
-    /** Deletes a realm's oldest pending rows beyond the bound; returns how many. */
-    int bound(EntityManager em, String realmId, long pending, int max) {
+    /** The destinations that have rows of any status. */
+    List<Lane> lanes(EntityManager em) {
+        return em
+                .createQuery(
+                        "select distinct o.realmId, o.destinationId from OutboxEntity o"
+                                + " where o.destinationId is not null",
+                        Object[].class)
+                .getResultList()
+                .stream()
+                .map(r -> new Lane((String) r[0], (String) r[1]))
+                .toList();
+    }
+
+    /** Deletes a destination's oldest pending rows beyond the bound; returns how many. */
+    int bound(EntityManager em, String destinationId, long pending, int max) {
         if (pending <= max) {
             return 0;
         }
         List<String> oldest =
                 em.createQuery(
-                                "select o.id from OutboxEntity o where o.realmId = :realm"
-                                        + " and o.status = 'PENDING' order by o.createdAt",
+                                "select o.id from OutboxEntity o where o.destinationId ="
+                                    + " :destination and o.status = 'PENDING' order by o.createdAt",
                                 String.class)
-                        .setParameter("realm", realmId)
+                        .setParameter("destination", destinationId)
                         .setMaxResults((int) Math.min(pending - max, Integer.MAX_VALUE))
                         .getResultList();
         int dropped = 0;

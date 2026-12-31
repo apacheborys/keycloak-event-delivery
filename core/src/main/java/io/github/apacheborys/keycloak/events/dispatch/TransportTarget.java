@@ -13,11 +13,12 @@ import java.util.function.Supplier;
 import org.keycloak.models.KeycloakSession;
 
 /**
- * One realm's transport for one batch. The settings are checked again against the operator policy
- * before the send (TDD-004 §4.4); a failure of the transport itself becomes a retry.
+ * One destination's transport for one batch. The settings are checked again against the operator
+ * policy before the send (TDD-004 §4.4); a failure of the transport itself becomes a retry.
  */
 record TransportTarget(
         String realmName,
+        String destinationName,
         DeliveryTransportFactory factory,
         RealmDeliverySettings settings,
         OperatorPolicy policy,

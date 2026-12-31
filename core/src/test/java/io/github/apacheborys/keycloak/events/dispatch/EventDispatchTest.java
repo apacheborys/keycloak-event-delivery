@@ -42,8 +42,10 @@ class EventDispatchTest {
         c.setId("c-" + id);
         c.setProviderId(EventDeliveryTab.ID);
         config.forEach(c::put);
+        c.setParentId(id);
         when(realm.getComponentsStream(id, UiTabProvider.class.getName()))
                 .thenAnswer(i -> Stream.of(c));
+        when(realm.getComponent("c-" + id)).thenReturn(c);
         when(realms.getRealm(id)).thenReturn(realm);
         return realm;
     }
@@ -71,10 +73,17 @@ class EventDispatchTest {
         var work = new EventDispatch.SessionWork(session, owner);
 
         Map<String, Dispatcher.Target> targets =
-                work.targets(List.of("on", "off", "missing", "deleted"));
-        assertEquals(List.of("on"), List.copyOf(targets.keySet()));
-        TransportTarget target = (TransportTarget) targets.get("on");
+                work.targets(
+                        List.of(
+                                new OutboxStore.Lane("on", "c-on"),
+                                new OutboxStore.Lane("off", "c-off"),
+                                new OutboxStore.Lane("missing", "c-missing"),
+                                new OutboxStore.Lane("on", "gone"),
+                                new OutboxStore.Lane("deleted", "c-deleted")));
+        assertEquals(List.of("c-on"), List.copyOf(targets.keySet()));
+        TransportTarget target = (TransportTarget) targets.get("c-on");
         assertEquals("on-name", target.realmName());
+        assertEquals("default", target.destinationName(), "the tab of 0.2");
         assertSame(probe, target.factory());
         assertEquals("probe", target.settings().transport());
 
@@ -82,6 +91,11 @@ class EventDispatchTest {
         assertFalse(work.realmExists("deleted"));
         assertEquals("on-name", work.realmName("on"));
         assertEquals("deleted", work.realmName("deleted"));
+        assertTrue(work.destinationExists(new OutboxStore.Lane("on", "c-on")));
+        assertFalse(work.destinationExists(new OutboxStore.Lane("on", "gone")));
+        assertFalse(work.destinationExists(new OutboxStore.Lane("deleted", "c-deleted")));
+        assertEquals("default", work.destinationName(new OutboxStore.Lane("on", "c-on")));
+        assertEquals("gone", work.destinationName(new OutboxStore.Lane("on", "gone")));
 
         JpaConnectionProvider jpa = mock(JpaConnectionProvider.class);
         EntityManager em = mock(EntityManager.class);

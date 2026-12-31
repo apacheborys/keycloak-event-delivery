@@ -16,6 +16,7 @@ import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
 
 import io.github.apacheborys.keycloak.events.dispatch.OutboxStore.Claimed;
+import io.github.apacheborys.keycloak.events.dispatch.OutboxStore.Lane;
 import io.github.apacheborys.keycloak.events.dispatch.OutboxStore.Settled;
 import io.github.apacheborys.keycloak.events.transport.DeliveryResult;
 import io.github.apacheborys.keycloak.events.transport.OutboxMessage;
@@ -52,6 +53,13 @@ class DispatcherTest {
     private final ExecutorService senders = Executors.newFixedThreadPool(2);
     private final Map<String, Dispatcher.Target> targets = new HashMap<>();
     private final Set<String> existing = new java.util.HashSet<>(Set.of("r1", "r2"));
+    private final Set<String> destinations = new java.util.HashSet<>(Set.of("r1", "r2", "d9"));
+
+    /** In these tests a destination's id is its realm's id, unless a test says otherwise. */
+    private static List<Lane> lanes(String... ids) {
+        return java.util.Arrays.stream(ids).map(id -> new Lane(id, id)).toList();
+    }
+
     private ExecutorService coordinator = new Direct();
 
     @AfterEach
@@ -98,12 +106,23 @@ class DispatcherTest {
                 }
 
                 @Override
-                public Map<String, Dispatcher.Target> targets(List<String> realmIds) {
+                public Map<String, Dispatcher.Target> targets(List<Lane> lanes) {
                     Map<String, Dispatcher.Target> found = new HashMap<>();
-                    realmIds.stream()
+                    lanes.stream()
+                            .map(Lane::destinationId)
                             .filter(targets::containsKey)
-                            .forEach(r -> found.put(r, targets.get(r)));
+                            .forEach(d -> found.put(d, targets.get(d)));
                     return found;
+                }
+
+                @Override
+                public boolean destinationExists(Lane lane) {
+                    return destinations.contains(lane.destinationId());
+                }
+
+                @Override
+                public String destinationName(Lane lane) {
+                    return lane.destinationId() + "-dest";
                 }
 
                 @Override
@@ -138,8 +157,9 @@ class DispatcherTest {
                 "node-a");
     }
 
-    private static Claimed row(String realm, String id) {
-        return new Claimed(realm, new OutboxMessage(id, realm, null, "user.created", "{}", 0));
+    private static Claimed row(String destination, String id) {
+        return new Claimed(
+                id, destination, new OutboxMessage(id, destination, null, "user.created", "{}", 0));
     }
 
     private static Dispatcher.Target target(
@@ -148,6 +168,11 @@ class DispatcherTest {
             @Override
             public String realmName() {
                 return name;
+            }
+
+            @Override
+            public String destinationName() {
+                return name + "-dest";
             }
 
             @Override
@@ -171,7 +196,7 @@ class DispatcherTest {
 
     @Test
     void doesNothingWithoutDueRows() {
-        when(store.dueRealms(em, 10_000)).thenReturn(List.of());
+        when(store.dueLanes(em, 10_000)).thenReturn(lanes());
         when(store.claim(eq(em), anyCollection(), anyLong(), anyString(), anyLong(), anyInt()))
                 .thenReturn(List.of());
         assertEquals(0, dispatcher().runBatch());
@@ -180,7 +205,7 @@ class DispatcherTest {
 
     @Test
     void givesEachSendADeadlineInsideTheLease() {
-        when(store.dueRealms(em, 10_000)).thenReturn(List.of("r1"));
+        when(store.dueLanes(em, 10_000)).thenReturn(lanes("r1"));
         List<Instant> deadlines = new ArrayList<>();
         targets.put(
                 "r1",
@@ -188,6 +213,11 @@ class DispatcherTest {
                     @Override
                     public String realmName() {
                         return "demo";
+                    }
+
+                    @Override
+                    public String destinationName() {
+                        return "demo-dest";
                     }
 
                     @Override
@@ -213,7 +243,7 @@ class DispatcherTest {
 
     @Test
     void claimsSendsAndSettles() {
-        when(store.dueRealms(em, 10_000)).thenReturn(List.of("r1", "r2"));
+        when(store.dueLanes(em, 10_000)).thenReturn(lanes("r1", "r2"));
         targets.put(
                 "r1",
                 target(
@@ -244,11 +274,39 @@ class DispatcherTest {
     }
 
     @Test
+    void sendsAnEventToEachDestinationAndSettlesEachRow() {
+        when(store.dueLanes(em, 10_000))
+                .thenReturn(List.of(new Lane("r1", "symfony"), new Lane("r1", "laravel")));
+        targets.put(
+                "symfony", target("demo", msgs -> List.of(new DeliveryResult.Delivered("ev-1"))));
+        targets.put(
+                "laravel",
+                target("demo", msgs -> List.of(new DeliveryResult.Retry("ev-1", "503"))));
+        Claimed toSymfony =
+                new Claimed(
+                        "row-s",
+                        "symfony",
+                        new OutboxMessage("ev-1", "r1", null, "user.created", "{}", 0));
+        Claimed toLaravel =
+                new Claimed(
+                        "row-l",
+                        "laravel",
+                        new OutboxMessage("ev-1", "r1", null, "user.created", "{}", 0));
+        when(store.claim(eq(em), anyCollection(), anyLong(), anyString(), anyLong(), anyInt()))
+                .thenReturn(List.of(toSymfony, toLaravel));
+        when(store.settle(eq(em), eq("node-a"), anyMap(), anyLong())).thenReturn(List.of());
+        assertEquals(2, dispatcher().runBatch());
+        Map<String, DeliveryResult> results = settledResults();
+        assertTrue(results.get("row-s") instanceof DeliveryResult.Delivered);
+        assertTrue(results.get("row-l") instanceof DeliveryResult.Retry);
+    }
+
+    @Test
     void skipsRealmsWithAnOpenCircuit() {
         for (int i = 0; i < CircuitBreaker.THRESHOLD; i++) {
             circuits.retried("r1", 10_000);
         }
-        when(store.dueRealms(em, 10_000)).thenReturn(List.of("r1"));
+        when(store.dueLanes(em, 10_000)).thenReturn(lanes("r1"));
         targets.put("r1", target("demo", msgs -> List.of()));
         dispatcher().runBatch();
         verify(store).claim(em, Set.of(), 10_000, "node-a", 1_000, 50);
@@ -256,7 +314,7 @@ class DispatcherTest {
 
     @Test
     void opensTheCircuitAfterARunOfRetries() {
-        when(store.dueRealms(em, 10_000)).thenReturn(List.of("r1"));
+        when(store.dueLanes(em, 10_000)).thenReturn(lanes("r1"));
         targets.put("r1", target("demo", msgs -> List.of()));
         List<Claimed> rows = new ArrayList<>();
         List<Settled> settled = new ArrayList<>();
@@ -273,7 +331,7 @@ class DispatcherTest {
 
     @Test
     void releasesRowsItHasNoTimeLeftToSend() {
-        when(store.dueRealms(any(), anyLong())).thenReturn(List.of("r1"));
+        when(store.dueLanes(any(), anyLong())).thenReturn(lanes("r1"));
         targets.put(
                 "r1",
                 target(
@@ -295,7 +353,7 @@ class DispatcherTest {
     @Test
     void leavesRowsThatAreStillSendingWhenTheLeaseEnds() throws Exception {
         CountDownLatch never = new CountDownLatch(1);
-        when(store.dueRealms(any(), anyLong())).thenReturn(List.of("r1"));
+        when(store.dueLanes(any(), anyLong())).thenReturn(lanes("r1"));
         targets.put(
                 "r1",
                 target(
@@ -317,7 +375,7 @@ class DispatcherTest {
 
     @Test
     void treatsAFailedSendAsUnknown() {
-        when(store.dueRealms(em, 10_000)).thenReturn(List.of("r1"));
+        when(store.dueLanes(em, 10_000)).thenReturn(lanes("r1"));
         targets.put(
                 "r1",
                 target(
@@ -336,7 +394,7 @@ class DispatcherTest {
         CountDownLatch started = new CountDownLatch(1);
         CountDownLatch release = new CountDownLatch(1);
         coordinator = Executors.newSingleThreadExecutor();
-        when(store.dueRealms(any(), anyLong()))
+        when(store.dueLanes(any(), anyLong()))
                 .thenAnswer(
                         i -> {
                             started.countDown();
@@ -350,17 +408,17 @@ class DispatcherTest {
         release.countDown();
         coordinator.shutdown();
         assertTrue(coordinator.awaitTermination(5, TimeUnit.SECONDS));
-        verify(store).dueRealms(any(), anyLong());
+        verify(store).dueLanes(any(), anyLong());
     }
 
     @Test
     void survivesAFailingBatchAndARejectedTrigger() {
-        when(store.dueRealms(any(), anyLong())).thenThrow(new IllegalStateException("db down"));
+        when(store.dueLanes(any(), anyLong())).thenThrow(new IllegalStateException("db down"));
         Dispatcher d = dispatcher();
         d.trigger();
         now.addAndGet(Dispatcher.STARTUP_GRACE_MS);
         d.trigger();
-        verify(store, org.mockito.Mockito.times(2)).dueRealms(any(), anyLong());
+        verify(store, org.mockito.Mockito.times(2)).dueLanes(any(), anyLong());
         java.util.concurrent.atomic.AtomicInteger attempts =
                 new java.util.concurrent.atomic.AtomicInteger();
         coordinator =
@@ -382,21 +440,33 @@ class DispatcherTest {
         existing.remove("r2");
         when(store.deleteDeadBefore(em, 10_000 - TimeUnit.DAYS.toMillis(7))).thenReturn(2);
         when(store.realms(em)).thenReturn(List.of("r1", "r2"));
-        when(store.depth(em)).thenReturn(Map.of("r1", 12L));
+        when(store.lanes(em)).thenReturn(List.of(new Lane("r1", "r1"), new Lane("r1", "gone")));
+        when(store.killWithoutDestination(em)).thenReturn(3);
+        when(store.depth(em)).thenReturn(Map.of(new Lane("r1", "r1"), 12L));
         when(store.bound(em, "r1", 12L, 10)).thenReturn(2);
         dispatcher().housekeep();
         verify(store).deleteRealm(em, "r2");
         verify(store, never()).deleteRealm(em, "r1");
+        verify(store).killWithoutDestination(em);
+        verify(store).deleteDestination(em, "gone");
+        verify(store, never()).deleteDestination(em, "r1");
         assertEquals(2, counter(DispatchMetrics.DROPPED, "r1-name"));
         assertEquals(
-                10, registry.get(DispatchMetrics.DEPTH).tag("realm", "r1-name").gauge().value());
+                10,
+                registry.get(DispatchMetrics.DEPTH)
+                        .tag("realm", "r1-name")
+                        .tag("destination", "r1-dest")
+                        .gauge()
+                        .value());
     }
 
     @Test
     void housekeepsQuietly() {
         when(store.realms(em)).thenReturn(List.of());
+        when(store.lanes(em)).thenReturn(List.of());
         when(store.depth(em)).thenReturn(Map.of());
         dispatcher().housekeep();
         verify(store, never()).deleteRealm(any(), anyString());
+        verify(store, never()).deleteDestination(any(), anyString());
     }
 }

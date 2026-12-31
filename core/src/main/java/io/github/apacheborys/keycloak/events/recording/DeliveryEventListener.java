@@ -2,10 +2,12 @@ package io.github.apacheborys.keycloak.events.recording;
 
 import io.github.apacheborys.keycloak.events.envelope.Envelope;
 import io.github.apacheborys.keycloak.events.envelope.EnvelopeMapper;
-import io.github.apacheborys.keycloak.events.settings.DeliverySettings;
-import io.github.apacheborys.keycloak.events.settings.EventDeliveryTab;
+import io.github.apacheborys.keycloak.events.settings.Destination;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.Optional;
 import java.util.Set;
+import java.util.UUID;
 import java.util.function.Function;
 import org.jboss.logging.Logger;
 import org.keycloak.events.Event;
@@ -56,28 +58,50 @@ class DeliveryEventListener implements EventListenerProvider {
             if (realm == null) {
                 return;
             }
-            Optional<DeliverySettings> settings = EventDeliveryTab.settingsOf(realm);
-            if (settings.isEmpty() || !settings.get().enabled()) {
+            List<Destination> destinations =
+                    Destination.of(realm).stream().filter(d -> d.settings().enabled()).toList();
+            if (destinations.isEmpty()) {
                 return;
             }
             mapping.apply(realm)
-                    .filter(envelope -> settings.get().records(envelope.type()))
                     .ifPresent(
-                            envelope ->
-                                    writer.recordAfterCommit(
-                                            session,
-                                            new OutboxRow(
-                                                    envelope.id(),
-                                                    realm.getId(),
-                                                    envelope.userId(),
-                                                    envelope.type().wireName(),
-                                                    EnvelopeMapper.payload(envelope),
-                                                    System.currentTimeMillis()),
-                                            realm.getName()));
+                            envelope -> {
+                                List<OutboxRow> rows = rows(envelope, realm, destinations);
+                                if (!rows.isEmpty()) {
+                                    writer.recordAfterCommit(session, rows, realm.getName());
+                                }
+                            });
         } catch (RuntimeException e) {
             // The request must never fail because of delivery.
             LOG.errorf("An event of realm %s was not recorded: %s", realmId, e);
         }
+    }
+
+    /** One row per destination that records this event type, all with the same payload. */
+    static List<OutboxRow> rows(
+            Envelope envelope, RealmModel realm, List<Destination> destinations) {
+        List<OutboxRow> rows = new ArrayList<>(destinations.size());
+        String payload = null;
+        long now = System.currentTimeMillis();
+        for (Destination destination : destinations) {
+            if (!destination.settings().records(envelope.type())) {
+                continue;
+            }
+            if (payload == null) {
+                payload = EnvelopeMapper.payload(envelope);
+            }
+            rows.add(
+                    new OutboxRow(
+                            UUID.randomUUID().toString(),
+                            envelope.id(),
+                            destination.id(),
+                            realm.getId(),
+                            envelope.userId(),
+                            envelope.type().wireName(),
+                            payload,
+                            now));
+        }
+        return rows;
     }
 
     @Override

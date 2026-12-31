@@ -5,6 +5,34 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Several destinations per realm (keycloak-cluster ADR 0018, TDD-009). A new provider, *Event destinations*: a page
+  in the admin console under Configure, or components over the Admin REST API, one per destination, each with a
+  name, a transport and its settings. Each event gets one outbox row per enabled destination; each destination is
+  delivered, ordered per user, retried, bounded and paused on its own, so one that is down never delays another.
+- Deleting a destination deletes its waiting events.
+- Metrics and log lines of delivery name the destination (`destination` tag).
+
+### Changed
+
+- Schema: changeSet `evd-outbox-4` adds `DESTINATION_ID` and `EVENT_ID` to `EVD_OUTBOX`, and two indexes led by
+  the destination. `ID` is now the row's own id; transports still receive the event id. Rows waiting at the upgrade
+  are kept and delivered: they belong to the realm's tab.
+- `max-rows-per-realm` bounds each destination's pending events.
+- The changeSet and the upgrade are tested on PostgreSQL (Keycloak 26.8.4); the fill of `DESTINATION_ID` uses a
+  correlated subquery, not yet tried on other databases.
+
+### Upgrade from 0.2
+
+- Nothing to set up: the tab *Event delivery* of a realm is read as its destination `default`, and is never written
+  to. Waiting events are delivered after the upgrade.
+- A waiting row whose realm had no tab at the upgrade cannot be sent; housekeeping marks it dead with "no
+  destination".
+- **The way back to 0.2** needs an empty outbox: 0.2 would send a 0.3 row's own id as the event id. Wait until
+  `EVD_OUTBOX` has no `PENDING` rows (or delete them, and let the apps' catch-up repair what they carried), stop
+  Keycloak, then put back the 0.2 jars. 0.2 ignores the page's destinations and keeps only the tab.
+
 ## [0.2.0] - 2026-12-28
 
 ### Fixed

@@ -168,14 +168,15 @@ class EventDeliveryTabTest {
     }
 
     @Test
-    void readsARealmsSettings() {
+    void findsTheRealmsTabComponent() {
         ComponentModel other = component("x", Map.of("enabled", "true"));
         other.setProviderId("Attributes");
         realmHas(other, component("c1", Map.of("enabled", "true", "transport", "http")));
-        DeliverySettings s = EventDeliveryTab.settingsOf(realm).orElseThrow();
-        assertEquals("http", s.transport());
+        ComponentModel tab = EventDeliveryTab.componentOf(realm).orElseThrow();
+        assertEquals("c1", tab.getId());
+        assertEquals("http", DeliverySettings.parse(tab.getConfig()).transport());
         realmHas(other);
-        assertTrue(EventDeliveryTab.settingsOf(realm).isEmpty());
+        assertTrue(EventDeliveryTab.componentOf(realm).isEmpty());
     }
 
     @Test

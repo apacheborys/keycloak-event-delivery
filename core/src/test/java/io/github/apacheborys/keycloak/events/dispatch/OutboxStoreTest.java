@@ -51,6 +51,8 @@ class OutboxStoreTest {
         OutboxEntity e = new OutboxEntity();
         e.id = id;
         e.realmId = "r1";
+        e.destinationId = "d1";
+        e.eventId = id;
         e.userId = "u1";
         e.type = "user.created";
         e.payload = "{}";
@@ -62,9 +64,10 @@ class OutboxStoreTest {
     }
 
     @Test
-    void findsRealmsWithDueRows() {
-        TypedQuery<String> q = typed(String.class, List.of("r1"));
-        assertEquals(List.of("r1"), store.dueRealms(em, 5L));
+    void findsDestinationsWithDueRows() {
+        TypedQuery<Object[]> q =
+                typed(Object[].class, List.<Object[]>of(new Object[] {"r1", "d1"}));
+        assertEquals(List.of(new OutboxStore.Lane("r1", "d1")), store.dueLanes(em, 5L));
         verify(q).setParameter("now", 5L);
     }
 
@@ -78,10 +81,13 @@ class OutboxStoreTest {
     @Test
     void claimsOldestFirstAndHoldsRowsBehindAWaitingOne() {
         TypedQuery<OutboxEntity> q = typed(OutboxEntity.class, List.of());
-        store.claim(em, Set.of("r1"), 1_000, "node-a", 60_000, 50);
+        store.claim(em, Set.of("d1"), 1_000, "node-a", 60_000, 50);
         org.mockito.ArgumentCaptor<String> jpql = org.mockito.ArgumentCaptor.forClass(String.class);
         verify(em).createQuery(jpql.capture(), eq(OutboxEntity.class));
         assertTrue(jpql.getValue().endsWith(" order by o.createdAt, o.id"), jpql.getValue());
+        assertTrue(
+                jpql.getValue().contains("e.destinationId = o.destinationId"),
+                "a user's order is kept per destination");
         assertTrue(
                 jpql.getValue()
                         .contains(
@@ -98,7 +104,7 @@ class OutboxStoreTest {
     void dropsRowsThatWouldOvertakeAnEarlierRowOutsideTheClaim() {
         // Another node locked a1 a moment ago, so skip-locked hid it: a2 and a3 must wait.
         TypedQuery<Object[]> earliest =
-                typed(Object[].class, List.<Object[]>of(new Object[] {"r1", "alice", 10L}));
+                typed(Object[].class, List.<Object[]>of(new Object[] {"d1", "alice", 10L}));
         List<OutboxEntity> rows =
                 List.of(
                         row("a2", "alice", 20),
@@ -115,7 +121,7 @@ class OutboxStoreTest {
 
     @Test
     void keepsRowsRecordedInTheSameMillisecondAsTheEarliestOutside() {
-        typed(Object[].class, List.<Object[]>of(new Object[] {"r1", "alice", 20L}));
+        typed(Object[].class, List.<Object[]>of(new Object[] {"d1", "alice", 20L}));
         List<OutboxEntity> kept =
                 OutboxStore.withoutOvertaking(em, List.of(row("a2", "alice", 20)));
         assertEquals(1, kept.size());
@@ -131,17 +137,19 @@ class OutboxStoreTest {
     @Test
     void claimsWithSkipLockedAndLeases() {
         OutboxEntity row = entity("m1", null, 1);
+        row.eventId = "ev-1";
         TypedQuery<OutboxEntity> q = typed(OutboxEntity.class, List.of(row));
         typed(Object[].class, List.of());
-        var claimed = store.claim(em, Set.of("r1"), 1_000, "node-a", 60_000, 50);
+        var claimed = store.claim(em, Set.of("d1"), 1_000, "node-a", 60_000, 50);
         verify(q).setLockMode(LockModeType.PESSIMISTIC_WRITE);
         verify(q).setHint("jakarta.persistence.lock.timeout", OutboxStore.SKIP_LOCKED);
         verify(q).setMaxResults(50);
-        verify(q).setParameter("realms", Set.of("r1"));
+        verify(q).setParameter("destinations", Set.of("d1"));
         assertEquals("node-a", row.leaseOwner);
         assertEquals(61_000L, row.leaseUntil);
-        assertEquals("r1", claimed.get(0).realmId());
-        assertEquals("m1", claimed.get(0).message().id());
+        assertEquals("d1", claimed.get(0).destinationId());
+        assertEquals("m1", claimed.get(0).rowId());
+        assertEquals("ev-1", claimed.get(0).message().id(), "the transport gets the event id");
         assertEquals(1, claimed.get(0).message().attempts());
     }
 
@@ -212,22 +220,28 @@ class OutboxStoreTest {
         Query q = update(4);
         assertEquals(4, store.deleteDeadBefore(em, 5));
         assertEquals(4, store.deleteRealm(em, "r1"));
+        assertEquals(4, store.deleteDestination(em, "d1"));
+        assertEquals(4, store.killWithoutDestination(em));
         verify(q).setParameter("cutoff", 5L);
         verify(q).setParameter("realm", "r1");
+        verify(q).setParameter("destination", "d1");
+        verify(q).setParameter("reason", OutboxStore.NO_DESTINATION);
     }
 
     @Test
     void reportsDepthAndRealms() {
         List<Object[]> rows = new ArrayList<>();
-        rows.add(new Object[] {"r1", 3L});
+        rows.add(new Object[] {"r1", "d1", 3L});
         typed(Object[].class, rows);
-        assertEquals(Map.of("r1", 3L), store.depth(em));
+        assertEquals(Map.of(new OutboxStore.Lane("r1", "d1"), 3L), store.depth(em));
+        typed(Object[].class, List.<Object[]>of(new Object[] {"r1", "d1"}));
+        assertEquals(List.of(new OutboxStore.Lane("r1", "d1")), store.lanes(em));
         typed(String.class, List.of("r1"));
         assertEquals(List.of("r1"), store.realms(em));
     }
 
     @Test
-    void boundsARealmInChunks() {
+    void boundsADestinationInChunks() {
         assertEquals(0, store.bound(em, "r1", 10, 10));
         List<String> ids = new ArrayList<>();
         for (int i = 0; i < 700; i++) {

@@ -20,6 +20,16 @@ public class OutboxEntity {
     @Column(name = "REALM_ID", length = 36, nullable = false)
     String realmId;
 
+    /**
+     * The destination's component; empty only for a 0.2 row whose realm had no tab (TDD-009 §4.2).
+     */
+    @Column(name = "DESTINATION_ID", length = 36)
+    String destinationId;
+
+    /** The event id, which the transports send; {@code id} is the row's own id since 0.3. */
+    @Column(name = "EVENT_ID", length = 36, nullable = false)
+    String eventId;
+
     @Column(name = "USER_ID", length = 36)
     String userId;
 
